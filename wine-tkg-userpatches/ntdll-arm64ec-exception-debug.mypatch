@@ -1,0 +1,46 @@
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 8790f07..c0f8083 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1061,6 +1061,9 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT_ARM64EC *dispatch
+                                 (void *)((char *)pc - (char *)module->DllBase) );
+         else
+             WINE_BACKTRACE_LOG( "%p: unknown module.\n", (void *)pc );
++        WINE_BACKTRACE_LOG( "ecdbg: pc=%p ec=%u funcentry=%p base=%p rsp=%I64x\n", (void *)pc,
++                            RtlIsEcCode( pc ), dispatch->FunctionEntry, (void *)dispatch->ImageBase,
++                            context->AMD64_Context.Rsp );
+     }
+ 
+     if (RtlVirtualUnwind2( type, dispatch->ImageBase, pc, dispatch->FunctionEntry, &context->AMD64_Context,
+@@ -1192,6 +1195,11 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
+ 
+     unwind_done:
+         if (!dispatch.EstablisherFrame) break;
++        if (!context.Pc)
++        {
++            ERR( "unwound to a null pc, giving up (code %08lx)\n", rec->ExceptionCode );
++            break;
++        }
+ 
+         if (!is_valid_arm64ec_frame( dispatch.EstablisherFrame ))
+         {
+@@ -1313,7 +1321,19 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     RtlInitializeExtendedContext( context, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ), &xctx );
+     context_arm_to_x64( &context->context, arm_ctx );
++    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++    {
++        UINT insn = 0;
++        NtReadVirtualMemory( NtCurrentProcess(), (void *)arm_ctx->Pc, &insn, sizeof(insn), NULL );
++        ERR( "ecdbg before: addr=%p host pc=%I64x insn=%08x sp=%I64x lr=%I64x x16=%I64x x17=%I64x ec(pc)=%u flags=%08x\n",
++             rec->ExceptionAddress, arm_ctx->Pc, insn, arm_ctx->Sp, arm_ctx->Lr, arm_ctx->X[16], arm_ctx->X[17],
++             RtlIsEcCode( arm_ctx->Pc ), (UINT)arm_ctx->ContextFlags );
++    }
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->context.AMD64_Context, arm_ctx );
++    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++        ERR( "ecdbg after: addr=%p rip=%I64x rsp=%I64x ec(rip)=%u reset=%p\n", rec->ExceptionAddress,
++             context->context.AMD64_Context.Rip, context->context.AMD64_Context.Rsp,
++             RtlIsEcCode( context->context.AMD64_Context.Rip ), pResetToConsistentState );
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))
