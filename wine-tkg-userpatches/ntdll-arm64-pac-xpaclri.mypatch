@@ -1,0 +1,30 @@
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -467,16 +467,18 @@
+ 
+ static void do_pac_auth( ARM64_NT_CONTEXT *context )
+ {
+-    register DWORD64 x17 __asm__( "x17" ) = context->Lr;
+-    register DWORD64 x16 __asm__( "x16" ) = context->Sp;
++    DWORD64 lr = context->Lr;
+ 
+-    /* This is the autib1716 instruction. The hint instruction is used here
+-     * as gcc does not assemble autib1716 for pre armv8.3a targets. For
+-     * pre-armv8.3a targets, this is just treated as a hint instruction, which
+-     * is ignored. */
+-    __asm__( "hint 0xe" : "+r"(x17) : "r"(x16) );
++    /* Strip the pointer authentication code from the saved LR (xpaclri)
++     * instead of authenticating it with autib1716. A failed authentication
++     * raises a synchronous fault (SIGILL) on CPUs implementing FEAT_FPAC,
++     * for instance when the exception happens before the prologue has signed
++     * LR. The fault then happens inside the exception dispatcher itself and
++     * recurses until the stack overflows. xpaclri never faults and is a hint
++     * (nop) on CPUs without pointer authentication. */
++    __asm__( "mov x30, %0\n\thint 0x7\n\tmov %0, x30" : "+r"(lr) : : "x30" );
+ 
+-    context->Lr = x17;
++    context->Lr = lr;
+ }
+ 
+ static void process_unwind_codes( BYTE *ptr, BYTE *end, ARM64_NT_CONTEXT *context,
