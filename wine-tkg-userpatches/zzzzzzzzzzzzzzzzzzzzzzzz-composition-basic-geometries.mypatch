@@ -1,0 +1,650 @@
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index a0b5807..d4c1b7a 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	accessibilitysettings.c \
+ 	classes.idl \
+ 	composition.c \
++	composition_geometries.c \
+ 	composition_path.c \
+ 	composition_shapes.c \
+ 	composition_shape_collection.c \
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+index c2534d1..0b53544 100644
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -10509,15 +10509,27 @@ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateBounceScalarAnimation)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateBounceVector2Animation)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateBounceVector3Animation)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateContainerShape)
+-DEFINE_COMPOSITOR5_CREATE_METHOD(CreateEllipseGeometry)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateLineGeometry)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreatePathKeyFrameAnimation)
+-DEFINE_COMPOSITOR5_CREATE_METHOD(CreateRectangleGeometry)
+-DEFINE_COMPOSITOR5_CREATE_METHOD(CreateRoundedRectangleGeometry)
+ DEFINE_COMPOSITOR5_CREATE_METHOD(CreateViewBox)
+ 
+ #undef DEFINE_COMPOSITOR5_CREATE_METHOD
+ 
++#define DEFINE_COMPOSITOR5_SHAPE_GEOMETRY_METHOD(name, kind) \
++    static HRESULT WINAPI compositor5_##name( struct compositor5_iface *iface, \
++            IInspectable **result ) \
++    { \
++        struct compositor *impl = impl_from_compositor5( iface ); \
++        return composition_shape_geometry_create( &impl->ICompositor_iface, kind, result ); \
++    }
++
++DEFINE_COMPOSITOR5_SHAPE_GEOMETRY_METHOD(CreateEllipseGeometry, COMPOSITION_SHAPE_GEOMETRY_ELLIPSE)
++DEFINE_COMPOSITOR5_SHAPE_GEOMETRY_METHOD(CreateRectangleGeometry, COMPOSITION_SHAPE_GEOMETRY_RECTANGLE)
++DEFINE_COMPOSITOR5_SHAPE_GEOMETRY_METHOD(CreateRoundedRectangleGeometry,
++        COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE)
++
++#undef DEFINE_COMPOSITOR5_SHAPE_GEOMETRY_METHOD
++
+ static HRESULT WINAPI compositor5_CreatePathGeometry( struct compositor5_iface *iface,
+         IInspectable **result )
+ {
+diff --git a/dlls/windows.ui/composition_geometries.c b/dlls/windows.ui/composition_geometries.c
+new file mode 100644
+index 0000000..45e0d68
+--- /dev/null
++++ b/dlls/windows.ui/composition_geometries.c
+@@ -0,0 +1,448 @@
++/* Windows.UI.Composition basic geometries (rectangle, rounded rectangle, ellipse)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "d2d1.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++struct shape_geometry
++{
++    ICompositionGeometry ICompositionGeometry_iface;
++    ICompositionRectangleGeometry ICompositionRectangleGeometry_iface;
++    ICompositionRoundedRectangleGeometry ICompositionRoundedRectangleGeometry_iface;
++    ICompositionEllipseGeometry ICompositionEllipseGeometry_iface;
++    ICompositionObject ICompositionObject_iface;
++    LONG ref;
++    enum composition_shape_geometry_kind kind;
++    ICompositor *compositor;
++    ICompositionPropertySet *properties;
++    FLOAT trim_end, trim_offset, trim_start;
++    struct Vector2 offset, size, corner_radius, center, radius;
++};
++
++static inline struct shape_geometry *impl_from_ICompositionGeometry( ICompositionGeometry *iface )
++{
++    return CONTAINING_RECORD( iface, struct shape_geometry, ICompositionGeometry_iface );
++}
++
++/* ICompositionGeometry carries the identity of the object (IUnknown, IInspectable); the other
++ * interfaces forward to it. */
++
++static HRESULT WINAPI geometry_QueryInterface( ICompositionGeometry *iface, REFIID iid, void **out )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_ICompositionGeometry )) *out = &impl->ICompositionGeometry_iface;
++    else if (IsEqualGUID( iid, &IID_ICompositionObject )) *out = &impl->ICompositionObject_iface;
++    else if (impl->kind == COMPOSITION_SHAPE_GEOMETRY_RECTANGLE &&
++             IsEqualGUID( iid, &IID_ICompositionRectangleGeometry ))
++        *out = &impl->ICompositionRectangleGeometry_iface;
++    else if (impl->kind == COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE &&
++             IsEqualGUID( iid, &IID_ICompositionRoundedRectangleGeometry ))
++        *out = &impl->ICompositionRoundedRectangleGeometry_iface;
++    else if (impl->kind == COMPOSITION_SHAPE_GEOMETRY_ELLIPSE &&
++             IsEqualGUID( iid, &IID_ICompositionEllipseGeometry ))
++        *out = &impl->ICompositionEllipseGeometry_iface;
++    else return E_NOINTERFACE;
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI geometry_AddRef( ICompositionGeometry *iface )
++{
++    return InterlockedIncrement( &impl_from_ICompositionGeometry(iface)->ref );
++}
++
++static ULONG WINAPI geometry_Release( ICompositionGeometry *iface )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        ICompositionPropertySet_Release( impl->properties );
++        ICompositor_Release( impl->compositor );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI geometry_GetIids( ICompositionGeometry *iface, ULONG *count, IID **iids )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++
++    if (!count || !iids) return E_POINTER;
++    *count = 0;
++    *iids = CoTaskMemAlloc( 3 * sizeof(**iids) );
++    if (!*iids) return E_OUTOFMEMORY;
++    switch (impl->kind)
++    {
++    case COMPOSITION_SHAPE_GEOMETRY_RECTANGLE:
++        (*iids)[0] = IID_ICompositionRectangleGeometry;
++        break;
++    case COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE:
++        (*iids)[0] = IID_ICompositionRoundedRectangleGeometry;
++        break;
++    default:
++        (*iids)[0] = IID_ICompositionEllipseGeometry;
++        break;
++    }
++    (*iids)[1] = IID_ICompositionGeometry;
++    (*iids)[2] = IID_ICompositionObject;
++    *count = 3;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_GetRuntimeClassName( ICompositionGeometry *iface, HSTRING *name )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++    const WCHAR *class_name;
++
++    if (!name) return E_POINTER;
++    switch (impl->kind)
++    {
++    case COMPOSITION_SHAPE_GEOMETRY_RECTANGLE:
++        class_name = RuntimeClass_Windows_UI_Composition_CompositionRectangleGeometry;
++        break;
++    case COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE:
++        class_name = RuntimeClass_Windows_UI_Composition_CompositionRoundedRectangleGeometry;
++        break;
++    default:
++        class_name = RuntimeClass_Windows_UI_Composition_CompositionEllipseGeometry;
++        break;
++    }
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI geometry_GetTrustLevel( ICompositionGeometry *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_get_TrimEnd( ICompositionGeometry *iface, FLOAT *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICompositionGeometry(iface)->trim_end;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_put_TrimEnd( ICompositionGeometry *iface, FLOAT value )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++
++    impl->trim_end = value;
++    composition_object_changed( impl->compositor );
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_get_TrimOffset( ICompositionGeometry *iface, FLOAT *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICompositionGeometry(iface)->trim_offset;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_put_TrimOffset( ICompositionGeometry *iface, FLOAT value )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++
++    impl->trim_offset = value;
++    composition_object_changed( impl->compositor );
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_get_TrimStart( ICompositionGeometry *iface, FLOAT *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICompositionGeometry(iface)->trim_start;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_put_TrimStart( ICompositionGeometry *iface, FLOAT value )
++{
++    struct shape_geometry *impl = impl_from_ICompositionGeometry( iface );
++
++    impl->trim_start = value;
++    composition_object_changed( impl->compositor );
++    return S_OK;
++}
++
++static const ICompositionGeometryVtbl geometry_vtbl =
++{
++    geometry_QueryInterface,
++    geometry_AddRef,
++    geometry_Release,
++    geometry_GetIids,
++    geometry_GetRuntimeClassName,
++    geometry_GetTrustLevel,
++    geometry_get_TrimEnd,
++    geometry_put_TrimEnd,
++    geometry_get_TrimOffset,
++    geometry_put_TrimOffset,
++    geometry_get_TrimStart,
++    geometry_put_TrimStart,
++};
++
++DEFINE_IINSPECTABLE( geometry_object, ICompositionObject, struct shape_geometry, ICompositionGeometry_iface )
++
++static HRESULT WINAPI geometry_object_get_Compositor( ICompositionObject *iface, ICompositor **value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICompositionObject(iface)->compositor;
++    ICompositor_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_object_get_Dispatcher( ICompositionObject *iface, ICoreDispatcher **value )
++{
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_object_get_Properties( ICompositionObject *iface,
++        ICompositionPropertySet **value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICompositionObject(iface)->properties;
++    ICompositionPropertySet_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_object_StartAnimation( ICompositionObject *iface, HSTRING name,
++        ICompositionAnimation *animation )
++{
++    FIXME( "iface %p, name %s, animation %p: animating geometry properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
++}
++
++static HRESULT WINAPI geometry_object_StopAnimation( ICompositionObject *iface, HSTRING name )
++{
++    return S_OK;
++}
++
++static const ICompositionObjectVtbl geometry_object_vtbl =
++{
++    geometry_object_QueryInterface,
++    geometry_object_AddRef,
++    geometry_object_Release,
++    geometry_object_GetIids,
++    geometry_object_GetRuntimeClassName,
++    geometry_object_GetTrustLevel,
++    geometry_object_get_Compositor,
++    geometry_object_get_Dispatcher,
++    geometry_object_get_Properties,
++    geometry_object_StartAnimation,
++    geometry_object_StopAnimation,
++};
++
++#define DEFINE_VECTOR2_PROPERTY( pfx, iface_type, name, field )                                    \
++    static HRESULT WINAPI pfx##_get_##name( iface_type *iface, struct Vector2 *value )             \
++    {                                                                                              \
++        if (!value) return E_POINTER;                                                              \
++        *value = impl_from_##iface_type( iface )->field;                                           \
++        return S_OK;                                                                               \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_put_##name( iface_type *iface, struct Vector2 value )              \
++    {                                                                                              \
++        struct shape_geometry *impl = impl_from_##iface_type( iface );                             \
++        impl->field = value;                                                                       \
++        composition_object_changed( impl->compositor );                                            \
++        return S_OK;                                                                               \
++    }
++
++DEFINE_IINSPECTABLE( rectangle, ICompositionRectangleGeometry, struct shape_geometry, ICompositionGeometry_iface )
++DEFINE_VECTOR2_PROPERTY( rectangle, ICompositionRectangleGeometry, Offset, offset )
++DEFINE_VECTOR2_PROPERTY( rectangle, ICompositionRectangleGeometry, Size, size )
++
++static const ICompositionRectangleGeometryVtbl rectangle_vtbl =
++{
++    rectangle_QueryInterface,
++    rectangle_AddRef,
++    rectangle_Release,
++    rectangle_GetIids,
++    rectangle_GetRuntimeClassName,
++    rectangle_GetTrustLevel,
++    rectangle_get_Offset,
++    rectangle_put_Offset,
++    rectangle_get_Size,
++    rectangle_put_Size,
++};
++
++DEFINE_IINSPECTABLE( rounded_rectangle, ICompositionRoundedRectangleGeometry, struct shape_geometry,
++        ICompositionGeometry_iface )
++DEFINE_VECTOR2_PROPERTY( rounded_rectangle, ICompositionRoundedRectangleGeometry, CornerRadius, corner_radius )
++DEFINE_VECTOR2_PROPERTY( rounded_rectangle, ICompositionRoundedRectangleGeometry, Offset, offset )
++DEFINE_VECTOR2_PROPERTY( rounded_rectangle, ICompositionRoundedRectangleGeometry, Size, size )
++
++static const ICompositionRoundedRectangleGeometryVtbl rounded_rectangle_vtbl =
++{
++    rounded_rectangle_QueryInterface,
++    rounded_rectangle_AddRef,
++    rounded_rectangle_Release,
++    rounded_rectangle_GetIids,
++    rounded_rectangle_GetRuntimeClassName,
++    rounded_rectangle_GetTrustLevel,
++    rounded_rectangle_get_CornerRadius,
++    rounded_rectangle_put_CornerRadius,
++    rounded_rectangle_get_Offset,
++    rounded_rectangle_put_Offset,
++    rounded_rectangle_get_Size,
++    rounded_rectangle_put_Size,
++};
++
++DEFINE_IINSPECTABLE( ellipse, ICompositionEllipseGeometry, struct shape_geometry, ICompositionGeometry_iface )
++DEFINE_VECTOR2_PROPERTY( ellipse, ICompositionEllipseGeometry, Center, center )
++DEFINE_VECTOR2_PROPERTY( ellipse, ICompositionEllipseGeometry, Radius, radius )
++
++static const ICompositionEllipseGeometryVtbl ellipse_vtbl =
++{
++    ellipse_QueryInterface,
++    ellipse_AddRef,
++    ellipse_Release,
++    ellipse_GetIids,
++    ellipse_GetRuntimeClassName,
++    ellipse_GetTrustLevel,
++    ellipse_get_Center,
++    ellipse_put_Center,
++    ellipse_get_Radius,
++    ellipse_put_Radius,
++};
++
++#undef DEFINE_VECTOR2_PROPERTY
++
++HRESULT composition_shape_geometry_create( ICompositor *compositor,
++        enum composition_shape_geometry_kind kind, IInspectable **result )
++{
++    struct shape_geometry *impl;
++    HRESULT hr;
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = composition_property_set_create( compositor, &impl->properties )))
++    {
++        free( impl );
++        return hr;
++    }
++    impl->ICompositionGeometry_iface.lpVtbl = &geometry_vtbl;
++    impl->ICompositionRectangleGeometry_iface.lpVtbl = &rectangle_vtbl;
++    impl->ICompositionRoundedRectangleGeometry_iface.lpVtbl = &rounded_rectangle_vtbl;
++    impl->ICompositionEllipseGeometry_iface.lpVtbl = &ellipse_vtbl;
++    impl->ICompositionObject_iface.lpVtbl = &geometry_object_vtbl;
++    impl->ref = 1;
++    impl->kind = kind;
++    impl->trim_end = 1.0f;
++    impl->compositor = compositor;
++    ICompositor_AddRef( compositor );
++
++    /* The caller receives the default interface of the runtime class. */
++    switch (kind)
++    {
++    case COMPOSITION_SHAPE_GEOMETRY_RECTANGLE:
++        *result = (IInspectable *)&impl->ICompositionRectangleGeometry_iface;
++        break;
++    case COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE:
++        *result = (IInspectable *)&impl->ICompositionRoundedRectangleGeometry_iface;
++        break;
++    default:
++        *result = (IInspectable *)&impl->ICompositionEllipseGeometry_iface;
++        break;
++    }
++    return S_OK;
++}
++
++/* Returns E_NOINTERFACE when the geometry is not one of the basic geometries above. */
++HRESULT composition_shape_geometry_get_geometry( ICompositionGeometry *geometry,
++        ID2D1Factory *factory, ID2D1Geometry **result )
++{
++    ICompositionRoundedRectangleGeometry *rounded;
++    ICompositionRectangleGeometry *rectangle;
++    ICompositionEllipseGeometry *ellipse;
++    struct Vector2 offset, size, radius, center;
++    HRESULT hr;
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++
++    if (SUCCEEDED(ICompositionGeometry_QueryInterface( geometry, &IID_ICompositionRoundedRectangleGeometry,
++            (void **)&rounded )))
++    {
++        ID2D1RoundedRectangleGeometry *value;
++        D2D1_ROUNDED_RECT rect;
++
++        ICompositionRoundedRectangleGeometry_get_CornerRadius( rounded, &radius );
++        ICompositionRoundedRectangleGeometry_get_Offset( rounded, &offset );
++        ICompositionRoundedRectangleGeometry_get_Size( rounded, &size );
++        ICompositionRoundedRectangleGeometry_Release( rounded );
++        rect.rect.left = offset.X;
++        rect.rect.top = offset.Y;
++        rect.rect.right = offset.X + size.X;
++        rect.rect.bottom = offset.Y + size.Y;
++        rect.radiusX = radius.X;
++        rect.radiusY = radius.Y;
++        if (SUCCEEDED(hr = ID2D1Factory_CreateRoundedRectangleGeometry( factory, &rect, &value )))
++            *result = (ID2D1Geometry *)value;
++        return hr;
++    }
++
++    if (SUCCEEDED(ICompositionGeometry_QueryInterface( geometry, &IID_ICompositionRectangleGeometry,
++            (void **)&rectangle )))
++    {
++        ID2D1RectangleGeometry *value;
++        D2D1_RECT_F rect;
++
++        ICompositionRectangleGeometry_get_Offset( rectangle, &offset );
++        ICompositionRectangleGeometry_get_Size( rectangle, &size );
++        ICompositionRectangleGeometry_Release( rectangle );
++        rect.left = offset.X;
++        rect.top = offset.Y;
++        rect.right = offset.X + size.X;
++        rect.bottom = offset.Y + size.Y;
++        if (SUCCEEDED(hr = ID2D1Factory_CreateRectangleGeometry( factory, &rect, &value )))
++            *result = (ID2D1Geometry *)value;
++        return hr;
++    }
++
++    if (SUCCEEDED(ICompositionGeometry_QueryInterface( geometry, &IID_ICompositionEllipseGeometry,
++            (void **)&ellipse )))
++    {
++        ID2D1EllipseGeometry *value;
++        D2D1_ELLIPSE shape;
++
++        ICompositionEllipseGeometry_get_Center( ellipse, &center );
++        ICompositionEllipseGeometry_get_Radius( ellipse, &radius );
++        ICompositionEllipseGeometry_Release( ellipse );
++        shape.point.x = center.X;
++        shape.point.y = center.Y;
++        shape.radiusX = radius.X;
++        shape.radiusY = radius.Y;
++        if (SUCCEEDED(hr = ID2D1Factory_CreateEllipseGeometry( factory, &shape, &value )))
++            *result = (ID2D1Geometry *)value;
++        return hr;
++    }
++
++    return E_NOINTERFACE;
++}
+diff --git a/dlls/windows.ui/composition_path.c b/dlls/windows.ui/composition_path.c
+index 29d3977..744e2e8 100644
+--- a/dlls/windows.ui/composition_path.c
++++ b/dlls/windows.ui/composition_path.c
+@@ -635,7 +635,7 @@ HRESULT composition_path_geometry_get_geometry( ICompositionGeometry *geometry,
+     if (!result) return E_POINTER;
+     *result = NULL;
+     hr = ICompositionGeometry_QueryInterface( geometry, &IID_ICompositionPathGeometry, (void **)&path_geometry );
+-    if (FAILED(hr)) return hr;
++    if (FAILED(hr)) return composition_shape_geometry_get_geometry( geometry, factory, result );
+     hr = ICompositionPathGeometry_get_Path( path_geometry, &path );
+     ICompositionPathGeometry_Release( path_geometry );
+     if (FAILED(hr) || !path) return hr;
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index fca00b8..e9a84de 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -74,6 +74,16 @@ struct ID2D1Factory;
+ struct ID2D1Geometry;
+ HRESULT composition_path_geometry_get_geometry( ICompositionGeometry *geometry,
+         struct ID2D1Factory *factory, struct ID2D1Geometry **result );
++enum composition_shape_geometry_kind
++{
++    COMPOSITION_SHAPE_GEOMETRY_RECTANGLE,
++    COMPOSITION_SHAPE_GEOMETRY_ROUNDED_RECTANGLE,
++    COMPOSITION_SHAPE_GEOMETRY_ELLIPSE,
++};
++HRESULT composition_shape_geometry_create( ICompositor *compositor,
++        enum composition_shape_geometry_kind kind, IInspectable **result );
++HRESULT composition_shape_geometry_get_geometry( ICompositionGeometry *geometry,
++        struct ID2D1Factory *factory, struct ID2D1Geometry **result );
+ HRESULT composition_dash_collection_create( ICompositor *compositor, IVector_FLOAT **result );
+ HRESULT composition_shape_collection_create( ICompositor *compositor, IVector_CompositionShape **result );
+ HRESULT composition_sprite_shape_create( ICompositor *compositor, ICompositionGeometry *geometry,
+diff --git a/include/windows.ui.composition.idl b/include/windows.ui.composition.idl
+index 2bb41dc..5a84c7a 100644
+--- a/include/windows.ui.composition.idl
++++ b/include/windows.ui.composition.idl
+@@ -61,6 +61,9 @@ namespace Windows.UI.Composition {
+     interface ICompositionSpriteShape;
+     interface ICompositionGeometry;
+     interface ICompositionPathGeometry;
++    interface ICompositionRectangleGeometry;
++    interface ICompositionRoundedRectangleGeometry;
++    interface ICompositionEllipseGeometry;
+     interface ICompositionPath;
+     interface ICompositionPathFactory;
+     interface ICompositionBrush;
+@@ -152,6 +155,9 @@ namespace Windows.UI.Composition {
+     runtimeclass CompositionSpriteShape;
+     runtimeclass CompositionGeometry;
+     runtimeclass CompositionPathGeometry;
++    runtimeclass CompositionRectangleGeometry;
++    runtimeclass CompositionRoundedRectangleGeometry;
++    runtimeclass CompositionEllipseGeometry;
+     runtimeclass CompositionPath;
+     runtimeclass CompositionEffectSourceParameter;
+     runtimeclass CompositionGraphicsDevice;
+@@ -658,6 +664,50 @@ namespace Windows.UI.Composition {
+         [propput] HRESULT Path([in] Windows.UI.Composition.CompositionPath *value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Composition.CompositionRectangleGeometry),
++        uuid(0cd51428-5356-4246-aecf-7a0b76975400)
++    ]
++    interface ICompositionRectangleGeometry : IInspectable
++        requires Windows.UI.Composition.ICompositionGeometry
++    {
++        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector2 value);
++        [propget] HRESULT Size([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Size([in] Windows.Foundation.Numerics.Vector2 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Composition.CompositionRoundedRectangleGeometry),
++        uuid(8770c822-1d50-4b8b-b013-7c9a0e46935f)
++    ]
++    interface ICompositionRoundedRectangleGeometry : IInspectable
++        requires Windows.UI.Composition.ICompositionGeometry
++    {
++        [propget] HRESULT CornerRadius([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT CornerRadius([in] Windows.Foundation.Numerics.Vector2 value);
++        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector2 value);
++        [propget] HRESULT Size([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Size([in] Windows.Foundation.Numerics.Vector2 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Composition.CompositionEllipseGeometry),
++        uuid(4801f884-f6ad-4b93-afa9-897b64e57b1f)
++    ]
++    interface ICompositionEllipseGeometry : IInspectable
++        requires Windows.UI.Composition.ICompositionGeometry
++    {
++        [propget] HRESULT Center([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Center([in] Windows.Foundation.Numerics.Vector2 value);
++        [propget] HRESULT Radius([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT Radius([in] Windows.Foundation.Numerics.Vector2 value);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 6.0),
+         exclusiveto(Windows.UI.Composition.CompositionPath),
+@@ -1370,6 +1420,39 @@ namespace Windows.UI.Composition {
+         interface Windows.UI.Composition.ICompositionObject;
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        threading(both)
++    ]
++    runtimeclass CompositionRectangleGeometry : Windows.UI.Composition.CompositionGeometry
++    {
++        [default] interface Windows.UI.Composition.ICompositionRectangleGeometry;
++        interface Windows.UI.Composition.ICompositionGeometry;
++        interface Windows.UI.Composition.ICompositionObject;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        threading(both)
++    ]
++    runtimeclass CompositionRoundedRectangleGeometry : Windows.UI.Composition.CompositionGeometry
++    {
++        [default] interface Windows.UI.Composition.ICompositionRoundedRectangleGeometry;
++        interface Windows.UI.Composition.ICompositionGeometry;
++        interface Windows.UI.Composition.ICompositionObject;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        threading(both)
++    ]
++    runtimeclass CompositionEllipseGeometry : Windows.UI.Composition.CompositionGeometry
++    {
++        [default] interface Windows.UI.Composition.ICompositionEllipseGeometry;
++        interface Windows.UI.Composition.ICompositionGeometry;
++        interface Windows.UI.Composition.ICompositionObject;
++    }
++
+     [
+         activatable(Windows.UI.Composition.ICompositionPathFactory, Windows.Foundation.UniversalApiContract, 6.0),
+         contract(Windows.Foundation.UniversalApiContract, 6.0),
