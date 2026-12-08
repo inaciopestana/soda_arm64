@@ -1,0 +1,108 @@
+diff --git a/dlls/ntdll/signal_arm64.c b/dlls/ntdll/signal_arm64.c
+index 7eddc57..b821cdb 100644
+--- a/dlls/ntdll/signal_arm64.c
++++ b/dlls/ntdll/signal_arm64.c
+@@ -243,6 +243,11 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
+     dispatch.HistoryTable  = &table;
+     dispatch.NonVolatileRegisters = nonvol_regs.Buffer;
+ 
++    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && RtlGetCurrentPeb()->ChpeV2ProcessInfo)
++        ERR( "ecdbg native seh dispatch in an ARM64EC process: code %08lx addr %p pc %p sp %p lr %p\n",
++             rec->ExceptionCode, rec->ExceptionAddress, (void *)orig_context->Pc, (void *)orig_context->Sp,
++             (void *)orig_context->Lr );
++
+     for (;;)
+     {
+         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context, need_backtrace( rec->ExceptionCode ) );
+@@ -321,6 +326,13 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
+         }
+ 
+         if (context.Sp == (ULONG64)NtCurrentTeb()->Tib.StackBase) break;
++        if (!context.Pc)
++        {
++            ERR( "ecdbg native: unwound to a null pc, giving up (code %08lx pc %p sp %p ec-process %u)\n",
++                 rec->ExceptionCode, (void *)orig_context->Pc, (void *)orig_context->Sp,
++                 RtlGetCurrentPeb()->ChpeV2ProcessInfo != NULL );
++            break;
++        }
+     }
+     return STATUS_UNHANDLED_EXCEPTION;
+ }
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index c0f8083..702ec3e 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1321,6 +1321,13 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     RtlInitializeExtendedContext( context, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ), &xctx );
+     context_arm_to_x64( &context->context, arm_ctx );
++    {
++        static LONG ecdbg_count;
++        LONG n = __sync_add_and_fetch( &ecdbg_count, 1 );
++        if (n <= 12 || rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++            ERR( "ecdbg prep #%d: code %08lx addr %p pc %p sp %p\n", (int)n, rec->ExceptionCode,
++                 rec->ExceptionAddress, (void *)arm_ctx->Pc, (void *)arm_ctx->Sp );
++    }
+     if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
+     {
+         UINT insn = 0;
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 1a3ec25..9d053c4 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2095,13 +2095,27 @@ static void redirect_ntdll_functions( HMODULE module )
+     const IMAGE_LOAD_CONFIG_DIRECTORY *loadcfg;
+     const IMAGE_ARM64EC_METADATA *metadata;
+ 
+-    if (!(loadcfg = get_module_data_dir( module, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, NULL ))) return;
+-    if (!(metadata = (void *)loadcfg->CHPEMetadataPointer)) return;
++    if (!(loadcfg = get_module_data_dir( module, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, NULL )))
++    {
++        fprintf( stderr, "ecdbg: ntdll has no load config, no arm64ec redirection\n" );
++        return;
++    }
++    if (!(metadata = (void *)loadcfg->CHPEMetadataPointer))
++    {
++        fprintf( stderr, "ecdbg: ntdll has no CHPE metadata, no arm64ec redirection\n" );
++        return;
++    }
+ #define REDIRECT(name) \
+     p##name = get_rva( module, redirect_arm64ec_rva( module, (char *)p##name - (char *)module, metadata ))
+     REDIRECT( DbgUiRemoteBreakin );
+     REDIRECT( KiRaiseUserExceptionDispatcher );
+-    REDIRECT( KiUserExceptionDispatcher );
++    {
++        void *ecdbg_old = pKiUserExceptionDispatcher;
++        REDIRECT( KiUserExceptionDispatcher );
++        fprintf( stderr, "ecdbg: KiUserExceptionDispatcher %p -> %p (ntdll %p, %u redirections)%s\n", ecdbg_old,
++                 pKiUserExceptionDispatcher, module, (unsigned int)metadata->RedirectionMetadataCount,
++                 ecdbg_old == pKiUserExceptionDispatcher ? " NOT REDIRECTED" : "" );
++    }
+     REDIRECT( KiUserApcDispatcher );
+     REDIRECT( KiUserCallbackDispatcher );
+     REDIRECT( KiUserEmulationDispatcher );
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index c18e650..1f52d72 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -764,6 +764,10 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
+     stack->sp = stack->context.Sp;
+     stack->pc = stack->context.Pc;
+ 
++    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++        ERR( "ecdbg unix signal raise: addr %p pc %p dispatcher %p ec %u\n", rec->ExceptionAddress,
++             (void *)context->Pc, (void *)pKiUserExceptionDispatcher, is_arm64ec() );
++
+     SP_sig(sigcontext) = (ULONG_PTR)stack;
+     PC_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
+     REGn_sig(18, sigcontext) = (ULONG_PTR)NtCurrentTeb();
+@@ -850,6 +854,9 @@ NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context
+     stack->sp = stack->context.Sp;
+     stack->pc = stack->context.Pc;
+ 
++    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++        ERR( "ecdbg unix NtRaiseException: addr %p pc %p dispatcher %p ec %u\n", rec->ExceptionAddress,
++             (void *)context->Pc, (void *)pKiUserExceptionDispatcher, is_arm64ec() );
+     frame->pc = (ULONG64)pKiUserExceptionDispatcher;
+     frame->sp = (ULONG64)stack;
+     frame->restore_flags |= CONTEXT_CONTROL;
