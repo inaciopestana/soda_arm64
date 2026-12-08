@@ -100,7 +100,8 @@ env:
   VALVE_WINE_TAG: 'experimental-wine-bleeding-edge-11.0-428201-20260904-pdf1645-w0509a0-dd7ac25-v35bdee'
   VALVE_WINE_COMMIT: '0509a0b64a4852741364c95bcdc67ae8f74ef11d'
   PROTON_COMMIT: 'b7a763327f0cb76e9e0bd53dc4de95dee0d4c3b7'
-  FEX_COMMIT: '1cc4b93e7a71c883ec021b71359f136394dc1f3c'
+  PROTON_FEX_COMMIT: '1cc4b93e7a71c883ec021b71359f136394dc1f3c'
+  FEX_COMMIT: '76adaa0f69d5534cd4d6978983d3a165ae39242c'
   OPENXR_SDK_COMMIT: '8899a91c17ce9618f565f42408b47db1d6e9ccc7'
   PGO_BASELINE_RUN_ID: '33972726566'
   BUILD_TOOLS_COMMIT: 'fcba104217c6daddddebe69d2dc2e39bc9025848'
@@ -4177,6 +4178,10 @@ jobs:
           git -C /tmp/proton checkout "$PROTON_COMMIT"
           test "$(git -C /tmp/proton rev-parse HEAD)" = "$PROTON_COMMIT"
           git -C /tmp/proton submodule update --init --recursive wine OpenXR-SDK FEX
+          test "$(git -C /tmp/proton/FEX rev-parse HEAD)" = "$PROTON_FEX_COMMIT"
+          git -C /tmp/proton/FEX fetch --no-tags origin "$FEX_COMMIT"
+          git -C /tmp/proton/FEX checkout --detach "$FEX_COMMIT"
+          git -C /tmp/proton/FEX submodule update --init --recursive
           test "$(git -C /tmp/proton/FEX rev-parse HEAD)" = "$FEX_COMMIT"
           test "$(git -C /tmp/proton/OpenXR-SDK rev-parse HEAD)" = "$OPENXR_SDK_COMMIT"
           git -C /tmp/proton/wine fetch --no-tags origin "$VALVE_WINE_TAG"
