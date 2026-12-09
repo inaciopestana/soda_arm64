@@ -1,0 +1,209 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+index 5fb8f52..0f80066 100644
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -742,6 +742,25 @@ struct redirect_visual_vtbl
+ };
+ struct redirect_visual_iface { const struct redirect_visual_vtbl *lpVtbl; };
+ 
++static const GUID layer_visual_iid =
++    {0xaf843985,0x0444,0x4887,{0x8e,0x83,0xb4,0x0b,0x25,0x3f,0x82,0x2c}};
++static const GUID layer_visual2_iid =
++    {0x98f9aeeb,0x6f23,0x49f1,{0x90,0xb1,0x1f,0x59,0xa1,0x4f,0xbc,0xe3}};
++struct layer_visual_iface;
++struct layer_visual_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)(struct layer_visual_iface *, REFIID, void **);
++    ULONG (WINAPI *AddRef)(struct layer_visual_iface *);
++    ULONG (WINAPI *Release)(struct layer_visual_iface *);
++    HRESULT (WINAPI *GetIids)(struct layer_visual_iface *, ULONG *, IID **);
++    HRESULT (WINAPI *GetRuntimeClassName)(struct layer_visual_iface *, HSTRING *);
++    HRESULT (WINAPI *GetTrustLevel)(struct layer_visual_iface *, TrustLevel *);
++    HRESULT (WINAPI *get_Property)(struct layer_visual_iface *, IInspectable **);
++    HRESULT (WINAPI *put_Property)(struct layer_visual_iface *, IInspectable *);
++};
++/* ILayerVisual (Effect) and ILayerVisual2 (Shadow) have the same shape: one object property. */
++struct layer_visual_iface { const struct layer_visual_vtbl *lpVtbl; };
++
+ static CRITICAL_SECTION visual_graph_cs;
+ static CRITICAL_SECTION_DEBUG visual_graph_cs_debug =
+ {
+@@ -1587,6 +1606,11 @@ struct sprite_visual
+     ICompositionViewBox *view_box;
+     BOOL is_shape;
+     struct redirect_visual_iface redirect_iface;
++    struct layer_visual_iface layer_iface;
++    struct layer_visual_iface layer2_iface;
++    IInspectable *layer_effect;
++    IInspectable *layer_shadow;
++    BOOL is_layer;
+     IVisual *source;
+     BOOL is_redirect;
+     struct composition_object2_iface object2_iface;
+@@ -1666,14 +1690,20 @@ static HRESULT WINAPI sprite_visual_QueryInterface( ISpriteVisual *iface, REFIID
+         IsEqualGUID( iid, &IID_IAgileObject ))
+         *out = impl_from_ISpriteVisual(iface)->is_shape ?
+                 (void *)&impl_from_ISpriteVisual(iface)->IShapeVisual_iface :
++                impl_from_ISpriteVisual(iface)->is_layer ?
++                (void *)&impl_from_ISpriteVisual(iface)->layer_iface :
+                 impl_from_ISpriteVisual(iface)->is_redirect ?
+                 (void *)&impl_from_ISpriteVisual(iface)->redirect_iface : (void *)iface;
+     else if (IsEqualGUID(iid, &redirect_visual_iid) && impl_from_ISpriteVisual(iface)->is_redirect)
+         *out = &impl_from_ISpriteVisual(iface)->redirect_iface;
++    else if (IsEqualGUID(iid, &layer_visual_iid) && impl_from_ISpriteVisual(iface)->is_layer)
++        *out = &impl_from_ISpriteVisual(iface)->layer_iface;
++    else if (IsEqualGUID(iid, &layer_visual2_iid) && impl_from_ISpriteVisual(iface)->is_layer)
++        *out = &impl_from_ISpriteVisual(iface)->layer2_iface;
+     else if (IsEqualGUID(iid, &IID_IShapeVisual) && impl_from_ISpriteVisual(iface)->is_shape)
+         *out = &impl_from_ISpriteVisual(iface)->IShapeVisual_iface;
+     else if (IsEqualGUID(iid, &IID_ISpriteVisual) && !impl_from_ISpriteVisual(iface)->is_redirect &&
+-            !impl_from_ISpriteVisual(iface)->is_shape)
++            !impl_from_ISpriteVisual(iface)->is_shape && !impl_from_ISpriteVisual(iface)->is_layer)
+         *out = iface;
+     else if (IsEqualGUID(iid,&composition_object2_iid))
+         *out = &impl_from_ISpriteVisual(iface)->object2_iface;
+@@ -1739,6 +1769,8 @@ static ULONG WINAPI sprite_visual_Release( ISpriteVisual *iface )
+         LeaveCriticalSection(&visual_graph_cs);
+         WindowsDeleteString(impl->comment);
+         if (impl->implicit_animations) IInspectable_Release(impl->implicit_animations);
++        if (impl->layer_effect) IInspectable_Release( impl->layer_effect );
++        if (impl->layer_shadow) IInspectable_Release( impl->layer_shadow );
+         if (impl->source) IVisual_Release(impl->source);
+         if (impl->shapes) IVector_CompositionShape_Release( impl->shapes );
+         if (impl->view_box) ICompositionViewBox_Release( impl->view_box );
+@@ -1758,6 +1790,7 @@ static HRESULT WINAPI sprite_visual_GetIids( ISpriteVisual *iface, ULONG *count,
+     if (!count || !iids) return E_POINTER;
+     if (!(values = CoTaskMemAlloc( 6 * sizeof(*values) ))) return E_OUTOFMEMORY;
+     values[0] = impl_from_ISpriteVisual(iface)->is_shape ? IID_IShapeVisual :
++            impl_from_ISpriteVisual(iface)->is_layer ? layer_visual_iid :
+             impl_from_ISpriteVisual(iface)->is_redirect ? redirect_visual_iid : IID_ISpriteVisual;
+     values[1] = IID_IVisual;
+     values[2] = IID_IContainerVisual;
+@@ -1775,6 +1808,8 @@ static HRESULT WINAPI sprite_visual_GetRuntimeClassName( ISpriteVisual *iface, H
+     if (impl_from_ISpriteVisual(iface)->is_shape)
+         return WindowsCreateString( RuntimeClass_Windows_UI_Composition_ShapeVisual,
+                 ARRAY_SIZE(RuntimeClass_Windows_UI_Composition_ShapeVisual) - 1, name );
++    if (impl_from_ISpriteVisual(iface)->is_layer)
++        return WindowsCreateString(L"Windows.UI.Composition.LayerVisual", 34, name);
+     if (impl_from_ISpriteVisual(iface)->is_redirect)
+         return WindowsCreateString(L"Windows.UI.Composition.RedirectVisual", 37, name);
+     return WindowsCreateString( RuntimeClass_Windows_UI_Composition_SpriteVisual,
+@@ -7320,6 +7355,78 @@ static const struct redirect_visual_vtbl redirect_visual_vtbl =
+     redirect_visual_put_Source,
+ };
+ 
++DEFINE_IINSPECTABLE_(layer_visual, struct layer_visual_iface, struct sprite_visual,
++        impl_from_layer_visual, layer_iface, &impl->ISpriteVisual_iface)
++
++static HRESULT WINAPI layer_visual_get_Effect(struct layer_visual_iface *iface, IInspectable **value)
++{
++    struct sprite_visual *impl = impl_from_layer_visual(iface);
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->layer_effect)) IInspectable_AddRef(*value);
++    return S_OK;
++}
++
++static HRESULT WINAPI layer_visual_put_Effect(struct layer_visual_iface *iface, IInspectable *value)
++{
++    struct sprite_visual *impl = impl_from_layer_visual(iface);
++    IInspectable *previous = impl->layer_effect;
++
++    if (value) IInspectable_AddRef(value);
++    impl->layer_effect = value;
++    if (previous) IInspectable_Release(previous);
++    compositor_notify_commit_needed(impl_from_ICompositor(impl->compositor));
++    return S_OK;
++}
++
++static const struct layer_visual_vtbl layer_visual_vtbl =
++{
++    layer_visual_QueryInterface,
++    layer_visual_AddRef,
++    layer_visual_Release,
++    layer_visual_GetIids,
++    layer_visual_GetRuntimeClassName,
++    layer_visual_GetTrustLevel,
++    layer_visual_get_Effect,
++    layer_visual_put_Effect,
++};
++
++DEFINE_IINSPECTABLE_(layer_visual2, struct layer_visual_iface, struct sprite_visual,
++        impl_from_layer_visual2, layer2_iface, &impl->ISpriteVisual_iface)
++
++static HRESULT WINAPI layer_visual2_get_Shadow(struct layer_visual_iface *iface, IInspectable **value)
++{
++    struct sprite_visual *impl = impl_from_layer_visual2(iface);
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->layer_shadow)) IInspectable_AddRef(*value);
++    return S_OK;
++}
++
++static HRESULT WINAPI layer_visual2_put_Shadow(struct layer_visual_iface *iface, IInspectable *value)
++{
++    struct sprite_visual *impl = impl_from_layer_visual2(iface);
++    IInspectable *previous = impl->layer_shadow;
++
++    if (value) IInspectable_AddRef(value);
++    impl->layer_shadow = value;
++    if (previous) IInspectable_Release(previous);
++    compositor_notify_commit_needed(impl_from_ICompositor(impl->compositor));
++    return S_OK;
++}
++
++static const struct layer_visual_vtbl layer_visual2_vtbl =
++{
++    layer_visual2_QueryInterface,
++    layer_visual2_AddRef,
++    layer_visual2_Release,
++    layer_visual2_GetIids,
++    layer_visual2_GetRuntimeClassName,
++    layer_visual2_GetTrustLevel,
++    layer_visual2_get_Shadow,
++    layer_visual2_put_Shadow,
++};
++
+ DEFINE_IINSPECTABLE_(visual_object2, struct composition_object2_iface, struct sprite_visual,
+         impl_from_visual_object2, object2_iface, &impl->ISpriteVisual_iface)
+ 
+@@ -7615,6 +7722,8 @@ static HRESULT WINAPI compositor_CreateSpriteVisual( ICompositor *iface, ISprite
+     impl->ISpriteVisual_iface.lpVtbl = &sprite_visual_vtbl;
+     impl->IVisual_iface.lpVtbl = &visual_vtbl;
+     impl->redirect_iface.lpVtbl = &redirect_visual_vtbl;
++    impl->layer_iface.lpVtbl = &layer_visual_vtbl;
++    impl->layer2_iface.lpVtbl = &layer_visual2_vtbl;
+     impl->object2_iface.lpVtbl = &visual_object2_vtbl;
+     impl->IVisual2_iface.lpVtbl = &visual2_vtbl;
+     impl->IContainerVisual_iface.lpVtbl = &container_visual_vtbl;
+@@ -9816,13 +9925,29 @@ static HRESULT WINAPI compositor2_CreateImplicitAnimationCollection( struct comp
+     return S_OK;
+ }
+ 
+-DEFINE_COMPOSITOR2_CREATE_METHOD(CreateLayerVisual)
+ DEFINE_COMPOSITOR2_CREATE_METHOD(CreateMaskBrush)
+ DEFINE_COMPOSITOR2_CREATE_METHOD(CreatePointLight)
+ DEFINE_COMPOSITOR2_CREATE_METHOD(CreateSpotLight)
+ 
+ #undef DEFINE_COMPOSITOR2_CREATE_METHOD
+ 
++static HRESULT WINAPI compositor2_CreateLayerVisual( struct compositor2_iface *iface, IInspectable **result )
++{
++    struct sprite_visual *impl;
++    ISpriteVisual *sprite;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (FAILED(hr = compositor_CreateSpriteVisual( &impl_from_compositor2( iface )->ICompositor_iface,
++            &sprite ))) return hr;
++    impl = impl_from_ISpriteVisual( sprite );
++    impl->is_layer = TRUE;
++    *result = (IInspectable *)&impl->layer_iface;
++    return S_OK;
++}
++
+ static HRESULT WINAPI compositor2_CreateStepEasingFunction( struct compositor2_iface *iface,
+         IInspectable **result )
+ {
