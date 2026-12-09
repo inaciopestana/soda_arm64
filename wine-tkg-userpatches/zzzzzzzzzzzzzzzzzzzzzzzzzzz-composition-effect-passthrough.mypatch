@@ -1,3 +1,14 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -6862,6 +6862,7 @@
+     struct effect_source_binding *binding;
+     HRESULT hr;
+ 
++    if (!node) return S_OK;
+     if (node->parameter)
+     {
+         if (composition_effect_find_binding( impl, node->source_name )) return S_OK;
 diff --git a/dlls/windows.ui/effect_graph.c b/dlls/windows.ui/effect_graph.c
 --- a/dlls/windows.ui/effect_graph.c
 +++ b/dlls/windows.ui/effect_graph.c
