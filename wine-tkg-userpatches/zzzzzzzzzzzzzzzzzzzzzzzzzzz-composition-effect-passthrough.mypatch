@@ -1,0 +1,68 @@
+diff --git a/dlls/windows.ui/effect_graph.c b/dlls/windows.ui/effect_graph.c
+--- a/dlls/windows.ui/effect_graph.c
++++ b/dlls/windows.ui/effect_graph.c
+@@ -20,6 +20,10 @@
+ #include "effect_graph.h"
+ #include "d2d1effects.h"
+ 
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
+ const GUID composition_effect_interop_iid =
+         {0x2fc57384, 0xa068, 0x44d7, {0xa3, 0x31, 0x30, 0x98, 0x2f, 0xcf, 0x71, 0x77}};
+ 
+@@ -124,7 +128,20 @@
+     if (FAILED(hr = metadata->lpVtbl->GetEffectId( metadata, &effect_id ))) goto done;
+     if (!IsEqualGUID( &effect_id, &CLSID_D2D1ArithmeticComposite ))
+     {
+-        hr = D2DERR_UNSUPPORTED_OPERATION;
++        /* Applications such as Office create factories for effects that are not implemented here
++         * (blur, shadow, ...) and treat a failure as fatal. Draw the first source unchanged instead. */
++        FIXME( "effect %s is not supported, using its first source unchanged.\n", debugstr_guid( &effect_id ) );
++        node->passthrough = TRUE;
++        for (i = 0; i < request_count; ++i) requests[i].matched = TRUE;
++        if (FAILED(hr = metadata->lpVtbl->GetSourceCount( metadata, &count ))) goto done;
++        if (count)
++        {
++            if (FAILED(hr = metadata->lpVtbl->GetSource( metadata, 0, &input ))) goto done;
++            if (!input) {hr = E_INVALIDARG; goto done;}
++            hr = composition_effect_node_compile( input, &frame, requests, request_count, &node->sources[0] );
++            IGraphicsEffectSource_Release( input );
++            input = NULL;
++        }
+         goto done;
+     }
+     hr = IGraphicsEffectSource_QueryInterface( source, &IID_IGraphicsEffect, (void **)&named );
+@@ -286,6 +303,11 @@
+         if (SUCCEEDED(hr) && !*image) hr = E_INVALIDARG;
+         return hr;
+     }
++    if (node->passthrough)
++    {
++        if (!node->sources[0]) return D2DERR_UNSUPPORTED_OPERATION;
++        return composition_effect_node_create_image( node->sources[0], context, properties, lookup, data, image );
++    }
+     for (i = 0; properties && i < node->property_count; ++i)
+     {
+         property = &node->properties[i];
+@@ -350,6 +372,8 @@
+     UINT i;
+ 
+     if (node->parameter) return S_OK;
++    if (node->passthrough)
++        return node->sources[0] ? composition_effect_node_init_properties( node->sources[0], properties ) : S_OK;
+     vector = (struct Vector4){node->coefficients.x, node->coefficients.y,
+             node->coefficients.z, node->coefficients.w};
+     for (i = 0; i < node->property_count; ++i)
+diff --git a/dlls/windows.ui/effect_graph.h b/dlls/windows.ui/effect_graph.h
+--- a/dlls/windows.ui/effect_graph.h
++++ b/dlls/windows.ui/effect_graph.h
+@@ -63,6 +63,7 @@
+     HSTRING name;
+     HSTRING source_name;
+     BOOL parameter;
++    BOOL passthrough;
+     D2D1_VECTOR_4F coefficients;
+     BOOL clamp_output;
+     UINT property_count;
