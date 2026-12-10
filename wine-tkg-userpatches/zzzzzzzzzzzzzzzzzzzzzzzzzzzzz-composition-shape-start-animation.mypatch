@@ -1,0 +1,146 @@
+diff --git a/dlls/windows.ui/composition_dash_collection.c b/dlls/windows.ui/composition_dash_collection.c
+--- a/dlls/windows.ui/composition_dash_collection.c
++++ b/dlls/windows.ui/composition_dash_collection.c
+@@ -19,6 +19,9 @@
+ 
+ #include <stdint.h>
+ #include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+ struct dash_collection
+ {
+@@ -552,7 +555,7 @@
+ {
+     if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI dash_collection_object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
+@@ -566,12 +569,14 @@
+ static HRESULT WINAPI dash_collection_object_StartAnimation( ICompositionObject *iface, HSTRING name,
+         ICompositionAnimation *animation )
+ {
+-    return E_NOTIMPL;
++    FIXME( "iface %p, name %s, animation %p: animating dash collection properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI dash_collection_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const ICompositionObjectVtbl dash_collection_object_vtbl =
+diff --git a/dlls/windows.ui/composition_path.c b/dlls/windows.ui/composition_path.c
+--- a/dlls/windows.ui/composition_path.c
++++ b/dlls/windows.ui/composition_path.c
+@@ -560,7 +560,7 @@
+ {
+     if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI geometry_object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
+@@ -574,12 +574,14 @@
+ static HRESULT WINAPI geometry_object_StartAnimation( ICompositionObject *iface, HSTRING name,
+         ICompositionAnimation *animation )
+ {
+-    return E_NOTIMPL;
++    FIXME( "iface %p, name %s, animation %p: animating path geometry properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI geometry_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const ICompositionObjectVtbl geometry_object_vtbl =
+diff --git a/dlls/windows.ui/composition_shape_collection.c b/dlls/windows.ui/composition_shape_collection.c
+--- a/dlls/windows.ui/composition_shape_collection.c
++++ b/dlls/windows.ui/composition_shape_collection.c
+@@ -19,6 +19,9 @@
+ 
+ #include <stdint.h>
+ #include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+ struct shape_collection
+ {
+@@ -582,7 +585,7 @@
+ {
+     if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shape_collection_object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
+@@ -596,12 +599,14 @@
+ static HRESULT WINAPI shape_collection_object_StartAnimation( ICompositionObject *iface, HSTRING name,
+         ICompositionAnimation *animation )
+ {
+-    return E_NOTIMPL;
++    FIXME( "iface %p, name %s, animation %p: animating shape collection properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shape_collection_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const ICompositionObjectVtbl shape_collection_object_vtbl =
+diff --git a/dlls/windows.ui/composition_shapes.c b/dlls/windows.ui/composition_shapes.c
+--- a/dlls/windows.ui/composition_shapes.c
++++ b/dlls/windows.ui/composition_shapes.c
+@@ -20,6 +20,9 @@
+ #include <math.h>
+ #include "private.h"
+ #include "d2d1_1.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+ struct sprite_shape
+ {
+@@ -136,7 +139,7 @@
+ {
+     if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shape_object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
+@@ -150,12 +153,14 @@
+ static HRESULT WINAPI shape_object_StartAnimation( ICompositionObject *iface, HSTRING name,
+         ICompositionAnimation *animation )
+ {
+-    return E_NOTIMPL;
++    FIXME( "iface %p, name %s, animation %p: animating shape properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shape_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static const ICompositionObjectVtbl shape_object_vtbl =
