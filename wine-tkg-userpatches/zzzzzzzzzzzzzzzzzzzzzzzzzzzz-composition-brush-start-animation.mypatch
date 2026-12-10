@@ -1,0 +1,51 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -3168,16 +3168,17 @@
+ static HRESULT WINAPI surface_object_StartAnimation( ICompositionObject *iface,
+         HSTRING name, ICompositionAnimation *animation )
+ {
+-    TRACE( "iface %p, name %s, animation %p.\n", iface, debugstr_hstring( name ), animation );
++    FIXME( "iface %p, name %s, animation %p: animating surface brush properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
+     return InterlockedCompareExchange( &surface_brush_from_ICompositionObject( iface )->closed, 0, 0 )
+-            ? RO_E_CLOSED : E_NOTIMPL;
++            ? RO_E_CLOSED : S_OK;
+ }
+ 
+ static HRESULT WINAPI surface_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
+     TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
+     return InterlockedCompareExchange( &surface_brush_from_ICompositionObject( iface )->closed, 0, 0 )
+-            ? RO_E_CLOSED : E_NOTIMPL;
++            ? RO_E_CLOSED : S_OK;
+ }
+ 
+ static const ICompositionObjectVtbl surface_object_vtbl =
+@@ -6728,7 +6729,9 @@
+ {
+     if (InterlockedCompareExchange( &effect_from_ICompositionObject( iface )->closed, 0, 0 )) return RO_E_CLOSED;
+     if (!name || !animation) return E_INVALIDARG;
+-    return E_NOTIMPL;
++    FIXME( "iface %p, name %s, animation %p: animating effect properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI effect_object_StopAnimation( ICompositionObject *iface, HSTRING name )
+@@ -10266,9 +10269,13 @@
+ static HRESULT WINAPI gradient_get_Properties( struct gradient_iface *iface, ICompositionPropertySet **value )
+ { if (!value) return E_POINTER; *value = NULL; if (iface->owner->closed) return RO_E_CLOSED; *value = iface->owner->properties; ICompositionPropertySet_AddRef( *value ); return S_OK; }
+ static HRESULT WINAPI gradient_StartAnimation( struct gradient_iface *iface, HSTRING name, ICompositionAnimation *animation )
+-{ return iface->owner->closed ? RO_E_CLOSED : E_NOTIMPL; }
++{
++    FIXME( "iface %p, name %s, animation %p: animating gradient brush properties is not supported.\n",
++           iface, debugstr_hstring( name ), animation );
++    return iface->owner->closed ? RO_E_CLOSED : S_OK;
++}
+ static HRESULT WINAPI gradient_StopAnimation( struct gradient_iface *iface, HSTRING name )
+-{ return iface->owner->closed ? RO_E_CLOSED : E_NOTIMPL; }
++{ return iface->owner->closed ? RO_E_CLOSED : S_OK; }
+ static HRESULT WINAPI gradient_Close( struct gradient_iface *iface )
+ { InterlockedExchange( &iface->owner->closed, TRUE ); return S_OK; }
+ static HRESULT WINAPI gradient_vector_GetAt( struct gradient_iface *iface, UINT32 index, struct gradient_iface **value )
