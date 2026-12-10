@@ -4262,10 +4262,17 @@ jobs:
           done
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
-          # usage: bash install.sh <runner dir>   (copies windows.ui.dll over the runner, keeps a .orig backup once)
+          # usage: bash install.sh [runner dir]
+          # Copies windows.ui.dll over a runner and keeps a .orig backup the first time.
+          # Without an argument it uses the newest soda-*-aarch64 runner in the Bottles runners folder.
           set -eu
           here="$(cd "$(dirname "$0")" && pwd)"
-          runner="${1:?runner dir}"
+          runner="${1:-}"
+          if test -z "$runner"; then
+            runner="$(ls -dt "$HOME"/.local/share/bottles/runners/soda-*-aarch64 2>/dev/null | head -n 1)"
+            test -n "$runner" || { echo "no runner found, pass its folder as argument" >&2; exit 1; }
+          fi
+          echo "runner: $runner"
           for arch in aarch64-windows x86_64-windows i386-windows; do
             dst="$runner/lib/wine/$arch/windows.ui.dll"
             test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
