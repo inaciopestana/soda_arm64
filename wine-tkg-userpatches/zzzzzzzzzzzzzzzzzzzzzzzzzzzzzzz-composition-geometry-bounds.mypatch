@@ -1,0 +1,80 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -11867,6 +11867,67 @@
+     return S_OK;
+ }
+ 
++static HRESULT geometry_get_bounds( ID2D1Geometry *geometry, D2D1_RECT_F *bounds )
++{
++    ID2D1RoundedRectangleGeometry *rounded;
++    ID2D1TransformedGeometry *transformed;
++    ID2D1EllipseGeometry *ellipse;
++    ID2D1Geometry *source;
++    D2D1_ROUNDED_RECT rounded_rect;
++    D2D1_MATRIX_3X2_F matrix;
++    D2D1_ELLIPSE value;
++    D2D1_RECT_F rect;
++    FLOAT x[4], y[4];
++    HRESULT hr;
++    UINT i;
++
++    hr = ID2D1Geometry_GetBounds( geometry, NULL, bounds );
++    if (hr != E_NOTIMPL) return hr;
++
++    /* The d2d1 geometries for rounded rectangles and ellipses do not implement GetBounds yet. */
++    if (SUCCEEDED(ID2D1Geometry_QueryInterface( geometry, &IID_ID2D1RoundedRectangleGeometry, (void **)&rounded )))
++    {
++        ID2D1RoundedRectangleGeometry_GetRoundedRect( rounded, &rounded_rect );
++        ID2D1RoundedRectangleGeometry_Release( rounded );
++        *bounds = rounded_rect.rect;
++        return S_OK;
++    }
++    if (SUCCEEDED(ID2D1Geometry_QueryInterface( geometry, &IID_ID2D1EllipseGeometry, (void **)&ellipse )))
++    {
++        ID2D1EllipseGeometry_GetEllipse( ellipse, &value );
++        ID2D1EllipseGeometry_Release( ellipse );
++        *bounds = (D2D1_RECT_F){value.point.x - value.radiusX, value.point.y - value.radiusY,
++                value.point.x + value.radiusX, value.point.y + value.radiusY};
++        return S_OK;
++    }
++    if (SUCCEEDED(ID2D1Geometry_QueryInterface( geometry, &IID_ID2D1TransformedGeometry, (void **)&transformed )))
++    {
++        ID2D1TransformedGeometry_GetSourceGeometry( transformed, &source );
++        ID2D1TransformedGeometry_GetTransform( transformed, &matrix );
++        ID2D1TransformedGeometry_Release( transformed );
++        hr = geometry_get_bounds( source, &rect );
++        ID2D1Geometry_Release( source );
++        if (FAILED(hr)) return hr;
++        x[0] = x[3] = rect.left; x[1] = x[2] = rect.right;
++        y[0] = y[1] = rect.top; y[2] = y[3] = rect.bottom;
++        for (i = 0; i < 4; ++i)
++        {
++            FLOAT tx = x[i] * matrix.m11 + y[i] * matrix.m21 + matrix.dx;
++            FLOAT ty = x[i] * matrix.m12 + y[i] * matrix.m22 + matrix.dy;
++            if (!i) *bounds = (D2D1_RECT_F){tx, ty, tx, ty};
++            else
++            {
++                if (tx < bounds->left) bounds->left = tx;
++                if (tx > bounds->right) bounds->right = tx;
++                if (ty < bounds->top) bounds->top = ty;
++                if (ty > bounds->bottom) bounds->bottom = ty;
++            }
++        }
++        return S_OK;
++    }
++    return hr;
++}
++
+ static HRESULT draw_shape_brush( ID2D1DeviceContext *context, ID2D1Geometry *geometry,
+         ICompositionBrush *brush, FLOAT opacity )
+ {
+@@ -11875,7 +11936,7 @@
+     HRESULT hr;
+ 
+     if (!brush) return S_OK;
+-    if (FAILED(hr = ID2D1Geometry_GetBounds( geometry, NULL, &bounds ))) return hr;
++    if (FAILED(hr = geometry_get_bounds( geometry, &bounds ))) return hr;
+     layer.contentBounds = bounds;
+     layer.geometricMask = geometry;
+     layer.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
