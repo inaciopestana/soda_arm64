@@ -1,0 +1,70 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -39,6 +39,7 @@
+ static IDCompositionVisual *dcomp_visual_from_visual( IVisual *iface );
+ static void surface_brush_bind( ICompositionSurfaceBrush *iface, IDCompositionVisual *visual );
+ static BOOL composition_brush_contains( ICompositionBrush *brush, ICompositionBrush *target, UINT depth );
++static BOOL composition_brush_is_gradient( ICompositionBrush *brush );
+ static HRESULT scalar_key_frame_animation_get_final_value( ICompositionAnimation *animation,
+         FLOAT *value );
+ static HRESULT boolean_key_frame_animation_get_final_value( ICompositionAnimation *animation,
+@@ -6818,7 +6819,9 @@
+     {
+         if (source->lpVtbl != &composition_brush_vtbl && source->lpVtbl != &surface_composition_brush_vtbl &&
+                 source->lpVtbl != &nine_grid_composition_brush_vtbl &&
+-                source->lpVtbl != &effect_composition_brush_vtbl) return E_NOTIMPL;
++                source->lpVtbl != &effect_composition_brush_vtbl && !composition_brush_is_gradient( source ))
++            FIXME( "iface %p, name %s, source %p: unknown brush type used as an effect source.\n",
++                   iface, debugstr_hstring( name ), source );
+         if (composition_brush_contains( source, &impl->ICompositionBrush_iface, 0 )) return E_INVALIDARG;
+         if (FAILED(hr = ICompositionBrush_QueryInterface( source, &IID_ICompositionObject, (void **)&object ))) return hr;
+         hr = ICompositionObject_get_Compositor( object, &compositor );
+@@ -11825,6 +11828,11 @@
+     return hr;
+ }
+ 
++static BOOL composition_brush_is_gradient( ICompositionBrush *brush )
++{
++    return (const void *)brush->lpVtbl == &gradient_brush_vtbl;
++}
++
+ static HRESULT draw_composition_brush( ID2D1DeviceContext *context, ICompositionBrush *brush,
+         const D2D1_RECT_F *bounds, FLOAT opacity, UINT depth )
+ {
+diff --git a/dlls/windows.ui/effect_graph.c b/dlls/windows.ui/effect_graph.c
+--- a/dlls/windows.ui/effect_graph.c
++++ b/dlls/windows.ui/effect_graph.c
+@@ -134,13 +134,15 @@
+         node->passthrough = TRUE;
+         for (i = 0; i < request_count; ++i) requests[i].matched = TRUE;
+         if (FAILED(hr = metadata->lpVtbl->GetSourceCount( metadata, &count ))) goto done;
+-        if (count)
++        /* Compile the first two inputs so that every source parameter can still be bound. */
++        for (i = 0; i < count && i < 2; ++i)
+         {
+-            if (FAILED(hr = metadata->lpVtbl->GetSource( metadata, 0, &input ))) goto done;
++            if (FAILED(hr = metadata->lpVtbl->GetSource( metadata, i, &input ))) goto done;
+             if (!input) {hr = E_INVALIDARG; goto done;}
+-            hr = composition_effect_node_compile( input, &frame, requests, request_count, &node->sources[0] );
++            hr = composition_effect_node_compile( input, &frame, requests, request_count, &node->sources[i] );
+             IGraphicsEffectSource_Release( input );
+             input = NULL;
++            if (FAILED(hr)) goto done;
+         }
+         goto done;
+     }
+@@ -373,7 +375,12 @@
+ 
+     if (node->parameter) return S_OK;
+     if (node->passthrough)
+-        return node->sources[0] ? composition_effect_node_init_properties( node->sources[0], properties ) : S_OK;
++    {
++        for (i = 0; i < 2; ++i)
++            if (node->sources[i] && FAILED(hr = composition_effect_node_init_properties( node->sources[i], properties )))
++                return hr;
++        return S_OK;
++    }
+     vector = (struct Vector4){node->coefficients.x, node->coefficients.y,
+             node->coefficients.z, node->coefficients.w};
+     for (i = 0; i < node->property_count; ++i)
