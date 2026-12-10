@@ -46,6 +46,11 @@ on:
         required: false
         type: boolean
         default: false
+      quick_dlls:
+        description: 'aarch64 only: build, then publish only the windows.ui DLLs (skips packaging and runtime checks)'
+        required: false
+        type: boolean
+        default: false
       architecture:
         description: 'Candidate architecture'
         required: true
@@ -4241,7 +4246,46 @@ jobs:
           make UNSTRIPPED_BUILD=1 WINE_DEPENDS= WINE_aarch64_DEPENDS= fex_unixlib
           make UNSTRIPPED_BUILD=1 WINE_DEPENDS= WINE_aarch64_DEPENDS= wineopenxr
 
+      - name: collect windows.ui DLLs
+        if: ${{ inputs.quick_dlls }}
+        env:
+          COMPONENT_NAME: ${{ steps.identity.outputs.component_name }}
+        run: |
+          files=/tmp/proton-build/dist/files
+          out="/tmp/quick/$COMPONENT_NAME-windows-ui"
+          strip_tool="$(command -v llvm-objcopy || true)"
+          for arch in aarch64-windows x86_64-windows i386-windows; do
+            src="$files/lib/wine/$arch/windows.ui.dll"
+            test -f "$src"
+            install -Dm755 "$src" "$out/lib/wine/$arch/windows.ui.dll"
+            if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/$arch/windows.ui.dll" || true; fi
+          done
+          cat > "$out/install.sh" <<'EOS'
+          #!/usr/bin/env bash
+          # usage: bash install.sh <runner dir>   (copies windows.ui.dll over the runner, keeps a .orig backup once)
+          set -eu
+          here="$(cd "$(dirname "$0")" && pwd)"
+          runner="${1:?runner dir}"
+          for arch in aarch64-windows x86_64-windows i386-windows; do
+            dst="$runner/lib/wine/$arch/windows.ui.dll"
+            test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
+            test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
+            cp -f "$here/lib/wine/$arch/windows.ui.dll" "$dst"
+            echo "ok $arch"
+          done
+          EOS
+          sed -i 's/^          //' "$out/install.sh"
+          ls -la "$out"/lib/wine/*/windows.ui.dll
+
+      - name: upload windows.ui DLLs
+        if: ${{ inputs.quick_dlls }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.identity.outputs.component_name }}-windows-ui
+          path: /tmp/quick/${{ steps.identity.outputs.component_name }}-windows-ui
+          if-no-files-found: error
       - name: package
+        if: ${{ !inputs.quick_dlls }}
         env:
           ARCHIVE_NAME: ${{ steps.identity.outputs.archive_name }}
           COMPONENT_NAME: ${{ steps.identity.outputs.component_name }}
@@ -4347,7 +4391,7 @@ jobs:
           compression-level: 1
 
       - name: upload ARM Eagle build log
-        if: always()
+        if: ${{ !inputs.quick_dlls && (always()) }}
         uses: actions/upload-artifact@v7
         with:
           name: eagle-arm64-build-${{ github.sha }}
@@ -4357,6 +4401,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: upload
+        if: ${{ !inputs.quick_dlls }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.identity.outputs.component_name }}
@@ -4366,6 +4411,7 @@ jobs:
           if-no-files-found: error
 
       - name: verify Windows architectures
+        if: ${{ !inputs.quick_dlls }}
         timeout-minutes: 10
         shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
         env:
@@ -4615,6 +4661,7 @@ jobs:
           "$runner_dir/bin/wineserver" -w
 
       - name: verify FLS callbacks
+        if: ${{ !inputs.quick_dlls }}
         shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
         timeout-minutes: 5
         env:
@@ -4624,7 +4671,7 @@ jobs:
             "$HOME/artifacts/soda-fls-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: upload FLS callback logs
-        if: always()
+        if: ${{ !inputs.quick_dlls && (always()) }}
         uses: actions/upload-artifact@v7
         with:
           name: fls-callbacks-${{ runner.arch }}-${{ github.sha }}
@@ -4636,6 +4683,7 @@ jobs:
           if-no-files-found: warn
 
       - name: verify imported type library lookup
+        if: ${{ !inputs.quick_dlls }}
         shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
         timeout-minutes: 10
         env:
@@ -4645,6 +4693,7 @@ jobs:
             "$HOME/artifacts/soda-typelib-imports-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: verify service startup timeout
+        if: ${{ !inputs.quick_dlls }}
         shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
         timeout-minutes: 5
         env:
@@ -4671,6 +4720,7 @@ jobs:
           grep -Fx 'SERVICE_START_RESULT failures=0' "$work/runtime.log"
 
       - name: verify application registry hives
+        if: ${{ !inputs.quick_dlls }}
         shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
         timeout-minutes: 10
         env:
@@ -4723,7 +4773,7 @@ jobs:
           done
 
       - uses: actions/upload-artifact@v7
-        if: always() && env.REGISTRY_WORK != ''
+        if: ${{ !inputs.quick_dlls && always() && env.REGISTRY_WORK != '' }}
         with:
           name: registry-runtime-${{ runner.arch }}-${{ github.sha }}
           path: |
