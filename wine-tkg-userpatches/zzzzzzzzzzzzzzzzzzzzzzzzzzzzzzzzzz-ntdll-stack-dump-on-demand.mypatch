@@ -1,7 +1,7 @@
 diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
-@@ -293,65 +293,132 @@
+@@ -293,65 +293,135 @@
  }
  
  
@@ -133,6 +133,9 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 +#if defined(__aarch64__) && !defined(__arm64ec__)
 +                sp = ctx.Sp;
 +                pc = ctx.Pc;
++#elif defined(__i386__)
++                sp = ctx.Esp;
++                pc = ctx.Eip;
 +#else
 +                sp = ctx.Rsp;
 +                pc = ctx.Rip;
@@ -164,7 +167,7 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
                  hits++;
              }
          }
-@@ -359,6 +426,77 @@
+@@ -359,6 +429,77 @@
      NtClose( thread );
  }
  
@@ -242,7 +245,7 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
  /******************************************************************************
   *      RtlpWaitForCriticalSection   (NTDLL.@)
   */
-@@ -386,7 +524,7 @@
+@@ -386,7 +527,7 @@
  
          ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
               crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
