@@ -1,0 +1,29 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -11968,6 +11968,7 @@
+     enum CompositionStrokeCap cap;
+     enum CompositionStrokeLineJoin join;
+     FLOAT rotation, cosine, sine, thickness;
++    BOOL skip_stroke = FALSE;
+     HRESULT close_hr;
+     HRESULT hr;
+ 
+@@ -12073,9 +12074,15 @@
+                 hr = ID2D1Geometry_Widen( geometry, thickness, style, NULL,
+                         D2D1_DEFAULT_FLATTENING_TOLERANCE, (ID2D1SimplifiedGeometrySink *)sink );
+                 close_hr = ID2D1GeometrySink_Close( sink );
+-                if (SUCCEEDED(hr)) hr = close_hr;
++                if (hr == E_NOTIMPL)
++                {
++                    FIXME( "stroking this geometry with a non-solid brush is not supported, skipping the stroke.\n" );
++                    hr = S_OK;
++                    skip_stroke = TRUE;
++                }
++                else if (SUCCEEDED(hr)) hr = close_hr;
+             }
+-            if (SUCCEEDED(hr)) hr = draw_shape_brush( context, (ID2D1Geometry *)outline, stroke, opacity );
++            if (SUCCEEDED(hr) && !skip_stroke) hr = draw_shape_brush( context, (ID2D1Geometry *)outline, stroke, opacity );
+         }
+     }
+     free( dashes );
