@@ -1,0 +1,88 @@
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -1624,6 +1624,68 @@
+ }
+ 
+ /***********************************************************************
++ *         TryCreatePackageDependency   (kernelbase.@)
++ */
++HRESULT WINAPI TryCreatePackageDependency( void *user, const WCHAR *family_name, UINT64 min_version,
++        int architectures, int lifetime_kind, const WCHAR *lifetime_artifact, int options, WCHAR **dependency_id )
++{
++    FIXME( "(%p %s %I64x %d %d %s %d %p): stub\n", user, debugstr_w(family_name), min_version, architectures,
++           lifetime_kind, debugstr_w(lifetime_artifact), options, dependency_id );
++    if (dependency_id) *dependency_id = NULL;
++    return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++}
++
++/***********************************************************************
++ *         AddPackageDependency   (kernelbase.@)
++ */
++HRESULT WINAPI AddPackageDependency( const WCHAR *dependency_id, int rank, int options, void **context,
++        WCHAR **package_full_name )
++{
++    FIXME( "(%s %d %d %p %p): stub\n", debugstr_w(dependency_id), rank, options, context, package_full_name );
++    if (context) *context = NULL;
++    if (package_full_name) *package_full_name = NULL;
++    return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++}
++
++/***********************************************************************
++ *         RemovePackageDependency   (kernelbase.@)
++ */
++HRESULT WINAPI RemovePackageDependency( void *context )
++{
++    FIXME( "(%p): stub\n", context );
++    return S_OK;
++}
++
++/***********************************************************************
++ *         DeletePackageDependency   (kernelbase.@)
++ */
++HRESULT WINAPI DeletePackageDependency( const WCHAR *dependency_id )
++{
++    FIXME( "(%s): stub\n", debugstr_w(dependency_id) );
++    return S_OK;
++}
++
++/***********************************************************************
++ *         GetResolvedPackageFullNameForPackageDependency   (kernelbase.@)
++ */
++HRESULT WINAPI GetResolvedPackageFullNameForPackageDependency( const WCHAR *dependency_id, WCHAR **package_full_name )
++{
++    FIXME( "(%s %p): stub\n", debugstr_w(dependency_id), package_full_name );
++    if (package_full_name) *package_full_name = NULL;
++    return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++}
++
++/***********************************************************************
++ *         GetIdForPackageDependencyContext   (kernelbase.@)
++ */
++HRESULT WINAPI GetIdForPackageDependencyContext( void *context, WCHAR **dependency_id )
++{
++    FIXME( "(%p %p): stub\n", context, dependency_id );
++    if (dependency_id) *dependency_id = NULL;
++    return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++}
++
++/***********************************************************************
+  *         GetCurrentPackagePath   (kernelbase.@)
+  */
+ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetCurrentPackagePath( UINT32 *length, WCHAR *path )
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -22,6 +22,12 @@
+ @ stdcall AddConsoleAliasA(str str str)
+ @ stdcall AddConsoleAliasW(wstr wstr wstr)
+ @ stdcall AddDllDirectory(wstr)
++@ stdcall AddPackageDependency(wstr long long ptr ptr)
++@ stdcall DeletePackageDependency(wstr)
++@ stdcall GetIdForPackageDependencyContext(ptr ptr)
++@ stdcall GetResolvedPackageFullNameForPackageDependency(wstr ptr)
++@ stdcall RemovePackageDependency(ptr)
++@ stdcall TryCreatePackageDependency(ptr wstr int64 long long wstr long ptr)
+ @ stdcall AddMandatoryAce(ptr long long long ptr)
+ @ stdcall AddRefActCtx(ptr)
+ # @ stub AddResourceAttributeAce
