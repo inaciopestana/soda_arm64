@@ -1,0 +1,43 @@
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -25,6 +25,7 @@
+ #endif
+ 
+ #include <pthread.h>
++#include <time.h>
+ #include <assert.h>
+ 
+ #include "ntstatus.h"
+@@ -367,10 +368,29 @@
+     }
+ }
+ 
++static void *user_lock_caller;
++
+ void user_lock(void)
+ {
+-    pthread_mutex_lock( &user_mutex );
+-    if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
++    if (pthread_mutex_trylock( &user_mutex ))
++    {
++        struct timespec ts;
++
++        for (;;)
++        {
++            clock_gettime( CLOCK_REALTIME, &ts );
++            ts.tv_sec += 5;
++            if (!pthread_mutex_timedlock( &user_mutex, &ts )) break;
++            ERR( "user lock wait timed out in thread %04x, blocked by %04x (rec %u, owner caller %p, user_lock %p, my caller %p)\n",
++                 (unsigned int)GetCurrentThreadId(), user_lock_thread, user_lock_rec, user_lock_caller,
++                 (void *)user_lock, __builtin_return_address(0) );
++        }
++    }
++    if (!user_lock_rec++)
++    {
++        user_lock_thread = GetCurrentThreadId();
++        user_lock_caller = __builtin_return_address(0);
++    }
+ }
+ 
+ void user_unlock(void)
