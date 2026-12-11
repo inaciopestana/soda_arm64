@@ -1,19 +1,57 @@
 diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
 --- a/dlls/win32u/sysparams.c
 +++ b/dlls/win32u/sysparams.c
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,11 @@
  #endif
  
  #include <pthread.h>
 +#include <time.h>
++#include <signal.h>
++#include <unistd.h>
++#include <execinfo.h>
++#include <sys/syscall.h>
  #include <assert.h>
  
  #include "ntstatus.h"
-@@ -367,10 +368,29 @@
+@@ -367,10 +372,66 @@
      }
  }
  
 +static void *user_lock_caller;
++static volatile int user_lock_unix_tid;
++static __thread int cached_unix_tid;
++
++/* Debug helper: print the native stack of the thread that owns the user lock, when another
++ * thread has been waiting for it for too long. */
++static void user_lock_owner_handler( int sig )
++{
++    void *frames[48];
++    char header[80];
++    int len, count;
++
++    count = backtrace( frames, ARRAY_SIZE(frames) );
++    len = snprintf( header, sizeof(header), "native stack of user lock owner (unix tid %d):\n", user_lock_unix_tid );
++    write( 2, header, len );
++    backtrace_symbols_fd( frames, count, 2 );
++    write( 2, "end of native stack\n", 20 );
++}
++
++static void dump_user_lock_owner(void)
++{
++    static int dumps;
++    struct sigaction act;
++    void *frames[2];
++    int sig = SIGRTMIN + 4, tid = user_lock_unix_tid;
++
++    if (!tid || __atomic_add_fetch( &dumps, 1, __ATOMIC_RELAXED ) > 4) return;
++    backtrace( frames, ARRAY_SIZE(frames) );  /* load libgcc outside of the signal handler */
++    memset( &act, 0, sizeof(act) );
++    act.sa_handler = user_lock_owner_handler;
++    act.sa_flags = SA_RESTART;
++    sigemptyset( &act.sa_mask );
++    sigaction( sig, &act, NULL );
++    syscall( SYS_tgkill, getpid(), tid, sig );
++}
 +
  void user_lock(void)
  {
@@ -31,11 +69,14 @@ diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
 +            ERR( "user lock wait timed out in thread %04x, blocked by %04x (rec %u, owner caller %p, user_lock %p, my caller %p)\n",
 +                 (unsigned int)GetCurrentThreadId(), user_lock_thread, user_lock_rec, user_lock_caller,
 +                 (void *)user_lock, __builtin_return_address(0) );
++            dump_user_lock_owner();
 +        }
 +    }
 +    if (!user_lock_rec++)
 +    {
++        if (!cached_unix_tid) cached_unix_tid = syscall( SYS_gettid );
 +        user_lock_thread = GetCurrentThreadId();
++        user_lock_unix_tid = cached_unix_tid;
 +        user_lock_caller = __builtin_return_address(0);
 +    }
  }
