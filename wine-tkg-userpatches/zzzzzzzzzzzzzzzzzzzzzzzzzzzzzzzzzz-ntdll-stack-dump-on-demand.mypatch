@@ -1,7 +1,7 @@
 diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
-@@ -293,43 +293,78 @@
+@@ -293,65 +293,132 @@
  }
  
  
@@ -86,6 +86,8 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 +    return cache_code;
  }
  
++static BOOL stack_dump_suspend;
++
  static void dump_thread_stack( const char *label, ULONG_PTR tid )
  {
      THREAD_BASIC_INFORMATION info;
@@ -103,11 +105,47 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
      UINT hits = 0, i;
  
      InitializeObjectAttributes( &attr, NULL, 0, NULL, NULL );
-@@ -343,15 +378,16 @@
+     cid.UniqueProcess = 0;
+     cid.UniqueThread = ULongToHandle( tid );
+-    if (NtOpenThread( &thread, THREAD_QUERY_LIMITED_INFORMATION, &attr, &cid )) return;
++    if (NtOpenThread( &thread, THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
++                      &attr, &cid ) &&
++        NtOpenThread( &thread, THREAD_QUERY_LIMITED_INFORMATION, &attr, &cid )) return;
+     if (!NtQueryInformationThread( thread, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
+         !NtReadVirtualMemory( NtCurrentProcess(), info.TebBaseAddress, &tib, sizeof(tib), NULL ))
+     {
++        ULONG_PTR sp = 0, pc = 0;
++        ULONG count;
++
+         low = tib.StackLimit;
          high = tib.StackBase;
          if (high - low > 0x800000) low = high - 0x800000;
-         ERR( "stack of %s thread %04lx: limit %p base %p\n", label, (ULONG)tid, tib.StackLimit, tib.StackBase );
+-        ERR( "stack of %s thread %04lx: limit %p base %p\n", label, (ULONG)tid, tib.StackLimit, tib.StackBase );
 -        for (page = (char *)((ULONG_PTR)low & ~(ULONG_PTR)0xfff); page < high && hits < 40; page += 0x1000)
++        if (stack_dump_suspend && tid != GetCurrentThreadId() && !NtSuspendThread( thread, &count ))
++        {
++            CONTEXT ctx;
++
++            memset( &ctx, 0, sizeof(ctx) );
++            ctx.ContextFlags = CONTEXT_CONTROL;
++            if (!NtGetContextThread( thread, &ctx ))
++            {
++#if defined(__aarch64__) && !defined(__arm64ec__)
++                sp = ctx.Sp;
++                pc = ctx.Pc;
++#else
++                sp = ctx.Rsp;
++                pc = ctx.Rip;
++#endif
++            }
++            NtResumeThread( thread, &count );
++        }
++        if (sp >= (ULONG_PTR)low && sp < (ULONG_PTR)high) low = (char *)(sp & ~(ULONG_PTR)7);
++        else sp = 0;
++        ERR( "stack of %s thread %04lx: limit %p base %p sp %p pc %p\n", label, (ULONG)tid,
++             tib.StackLimit, tib.StackBase, (void *)sp, (void *)pc );
++        if (pc && stack_address_is_code( pc, &base ))
++            ERR( "  pc: L\"%s\"+%08lx\n", debugstr_w( stack_module_name( base ) ) + 2, (ULONG)(pc - (ULONG_PTR)base) );
 +        for (page = (char *)((ULONG_PTR)low & ~(ULONG_PTR)0xfff); page < high && hits < 150; page += 0x1000)
          {
              if (NtReadVirtualMemory( NtCurrentProcess(), page, buffer, sizeof(buffer), &read ) ||
@@ -118,6 +156,7 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 -                if (!stack_address_is_code( buffer[i], &module, &rva )) continue;
 -                ERR( "  %p: %s+%08lx\n", page + i * sizeof(*buffer),
 -                     debugstr_wn( module->BaseDllName.Buffer, module->BaseDllName.Length / sizeof(WCHAR) ), rva );
++                if (page + i * sizeof(*buffer) < low) continue;
 +                if (buffer[i] == last || !stack_address_is_code( buffer[i], &base )) continue;
 +                last = buffer[i];
 +                ERR( "  %p: L\"%s\"+%08lx\n", page + i * sizeof(*buffer),
@@ -125,7 +164,7 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
                  hits++;
              }
          }
-@@ -359,6 +395,75 @@
+@@ -359,6 +426,77 @@
      NtClose( thread );
  }
  
@@ -187,9 +226,11 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 +
 +/* Started at process init when WINE_STACKDUMP=1: creating the file /tmp/wine-stackdump makes
 + * this process print the stacks of all its threads. */
-+void start_stack_watchdog(void)
++void start_stack_watchdog( BOOL suspend )
 +{
 +    HANDLE thread;
++
++    stack_dump_suspend = suspend;
 +
 +    if (NtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), (PRTL_THREAD_START_ROUTINE)stack_watchdog_thread,
 +                          NULL, THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, 0, 0, 0, NULL ))
@@ -201,7 +242,7 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
  /******************************************************************************
   *      RtlpWaitForCriticalSection   (NTDLL.@)
   */
-@@ -386,7 +491,7 @@
+@@ -386,7 +524,7 @@
  
          ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
               crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
@@ -213,13 +254,14 @@ diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
-@@ -4794,6 +4794,10 @@
+@@ -4794,6 +4794,11 @@
  
          NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
          if (port) process_breakpoint();
 +        {
 +            WCHAR dump_env[16];
-+            if (get_env( L"WINE_STACKDUMP", dump_env, sizeof(dump_env) ) && dump_env[0] == L'1') start_stack_watchdog();
++            if (get_env( L"WINE_STACKDUMP", dump_env, sizeof(dump_env) ) && (dump_env[0] == L'1' || dump_env[0] == L'2'))
++                start_stack_watchdog( dump_env[0] == L'2' );
 +        }
      }
      else
@@ -231,7 +273,7 @@ diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
  
  /* init routines */
  extern void loader_init( CONTEXT *context, void **entry );
-+extern void start_stack_watchdog(void);
++extern void start_stack_watchdog( BOOL suspend );
  extern void version_init(void);
  extern void debug_init(void);
  extern void actctx_init(void);
