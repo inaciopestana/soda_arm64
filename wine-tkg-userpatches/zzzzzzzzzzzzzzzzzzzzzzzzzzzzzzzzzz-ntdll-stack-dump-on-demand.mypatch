@@ -1,0 +1,237 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -293,43 +293,78 @@
+ }
+ 
+ 
+-/* Debug helper: print the code addresses found on the stack of a thread that holds or waits
+- * for a section that timed out, to find out what the thread is doing. */
+-static BOOL stack_address_is_code( ULONG_PTR addr, LDR_DATA_TABLE_ENTRY **module, ULONG *rva )
+-{
+-    LDR_DATA_TABLE_ENTRY *ldr;
+-    IMAGE_NT_HEADERS *nt;
+-    IMAGE_SECTION_HEADER *sec;
+-    UINT i;
++/* Debug helpers: print the code addresses found on the stack of a thread, to find out what it
++ * is doing.  This never takes the loader lock, so it is safe to use while that lock is stuck. */
++struct stack_module
++{
++    void  *base;
++    WCHAR  name[40];
++};
++
++static struct stack_module stack_modules[64];
++static UINT stack_module_count;
+ 
+-    if (LdrFindEntryForAddress( (void *)addr, &ldr )) return FALSE;
+-    if (!(nt = RtlImageNtHeader( ldr->DllBase ))) return FALSE;
+-    *rva = addr - (ULONG_PTR)ldr->DllBase;
+-    sec = IMAGE_FIRST_SECTION( nt );
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
++static const WCHAR *stack_module_name( void *base )
++{
++    BYTE buffer[sizeof(MEMORY_SECTION_NAME) + 520 * sizeof(WCHAR)];
++    MEMORY_SECTION_NAME *info = (MEMORY_SECTION_NAME *)buffer;
++    struct stack_module *mod;
++    UINT i, len, start;
++
++    for (i = 0; i < stack_module_count; i++)
++        if (stack_modules[i].base == base) return stack_modules[i].name;
++    if (stack_module_count >= ARRAY_SIZE(stack_modules)) return L"?";
++    mod = &stack_modules[stack_module_count];
++    mod->base = base;
++    wcscpy( mod->name, L"?" );
++    if (!NtQueryVirtualMemory( NtCurrentProcess(), base, MemoryMappedFilenameInformation, buffer, sizeof(buffer), NULL ))
+     {
+-        ULONG size = max( sec->Misc.VirtualSize, sec->SizeOfRawData );
+-        if (*rva >= sec->VirtualAddress && *rva < sec->VirtualAddress + size)
+-        {
+-            *module = ldr;
+-            return !!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE);
+-        }
++        len = info->SectionFileName.Length / sizeof(WCHAR);
++        for (start = len; start; start--) if (info->SectionFileName.Buffer[start - 1] == '\\') break;
++        len -= start;
++        if (len >= ARRAY_SIZE(mod->name)) len = ARRAY_SIZE(mod->name) - 1;
++        memcpy( mod->name, info->SectionFileName.Buffer + start, len * sizeof(WCHAR) );
++        mod->name[len] = 0;
++    }
++    stack_module_count++;
++    return mod->name;
++}
++
++static BOOL stack_address_is_code( ULONG_PTR addr, void **base )
++{
++    static ULONG_PTR cache_start, cache_end;
++    static BOOL cache_code;
++    static void *cache_base;
++    MEMORY_BASIC_INFORMATION mbi;
++
++    if (addr >= cache_start && addr < cache_end)
++    {
++        *base = cache_base;
++        return cache_code;
+     }
+-    return FALSE;
++    if (addr < 0x10000 || addr >= 0x800000000000ull) return FALSE;
++    if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)addr, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ))
++        return FALSE;
++    cache_start = (ULONG_PTR)mbi.BaseAddress;
++    cache_end = cache_start + mbi.RegionSize;
++    cache_base = mbi.AllocationBase;
++    cache_code = mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE &&
++                 (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
++    *base = cache_base;
++    return cache_code;
+ }
+ 
+ static void dump_thread_stack( const char *label, ULONG_PTR tid )
+ {
+     THREAD_BASIC_INFORMATION info;
+     OBJECT_ATTRIBUTES attr;
+-    LDR_DATA_TABLE_ENTRY *module;
+     CLIENT_ID cid;
+     NT_TIB tib;
+     HANDLE thread;
+-    ULONG_PTR buffer[512];
++    ULONG_PTR buffer[512], last = 0;
+     char *page, *low, *high;
+     SIZE_T read;
+-    ULONG rva;
++    void *base;
+     UINT hits = 0, i;
+ 
+     InitializeObjectAttributes( &attr, NULL, 0, NULL, NULL );
+@@ -343,15 +378,16 @@
+         high = tib.StackBase;
+         if (high - low > 0x800000) low = high - 0x800000;
+         ERR( "stack of %s thread %04lx: limit %p base %p\n", label, (ULONG)tid, tib.StackLimit, tib.StackBase );
+-        for (page = (char *)((ULONG_PTR)low & ~(ULONG_PTR)0xfff); page < high && hits < 40; page += 0x1000)
++        for (page = (char *)((ULONG_PTR)low & ~(ULONG_PTR)0xfff); page < high && hits < 150; page += 0x1000)
+         {
+             if (NtReadVirtualMemory( NtCurrentProcess(), page, buffer, sizeof(buffer), &read ) ||
+                 read < sizeof(buffer)) continue;
+-            for (i = 0; i < ARRAY_SIZE(buffer) && hits < 40; i++)
++            for (i = 0; i < ARRAY_SIZE(buffer) && hits < 150; i++)
+             {
+-                if (!stack_address_is_code( buffer[i], &module, &rva )) continue;
+-                ERR( "  %p: %s+%08lx\n", page + i * sizeof(*buffer),
+-                     debugstr_wn( module->BaseDllName.Buffer, module->BaseDllName.Length / sizeof(WCHAR) ), rva );
++                if (buffer[i] == last || !stack_address_is_code( buffer[i], &base )) continue;
++                last = buffer[i];
++                ERR( "  %p: L\"%s\"+%08lx\n", page + i * sizeof(*buffer),
++                     debugstr_w( stack_module_name( base ) ) + 2, (ULONG)(buffer[i] - (ULONG_PTR)base) );
+                 hits++;
+             }
+         }
+@@ -359,6 +395,75 @@
+     NtClose( thread );
+ }
+ 
++static void dump_all_thread_stacks(void)
++{
++    SYSTEM_PROCESS_INFORMATION *spi;
++    ULONG size = 0x40000, needed;
++    NTSTATUS status;
++    UINT i;
++
++    ERR( "dumping the stacks of all threads of process %04lx\n", GetCurrentProcessId() );
++    for (;;)
++    {
++        if (!(spi = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return;
++        status = NtQuerySystemInformation( SystemProcessInformation, spi, size, &needed );
++        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
++        RtlFreeHeap( GetProcessHeap(), 0, spi );
++        size = needed + 0x4000;
++    }
++    if (!status)
++    {
++        SYSTEM_PROCESS_INFORMATION *p = spi;
++        for (;;)
++        {
++            if (HandleToULong( p->UniqueProcessId ) == GetCurrentProcessId())
++            {
++                for (i = 0; i < p->dwThreadCount; i++)
++                    dump_thread_stack( "all", HandleToULong( p->ti[i].ClientId.UniqueThread ) );
++                break;
++            }
++            if (!p->NextEntryOffset) break;
++            p = (SYSTEM_PROCESS_INFORMATION *)((char *)p + p->NextEntryOffset);
++        }
++    }
++    RtlFreeHeap( GetProcessHeap(), 0, spi );
++    ERR( "end of the stack dump\n" );
++}
++
++static DWORD WINAPI stack_watchdog_thread( void *arg )
++{
++    static const WCHAR trigger[] = L"\\??\\Z:\\tmp\\wine-stackdump";
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES attr;
++    FILE_BASIC_INFORMATION basic;
++    LARGE_INTEGER delay;
++
++    RtlInitUnicodeString( &name, trigger );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    delay.QuadPart = -10000000;  /* 1 second */
++    for (;;)
++    {
++        NtDelayExecution( FALSE, &delay );
++        if (NtQueryAttributesFile( &attr, &basic )) continue;
++        NtDeleteFile( &attr );
++        dump_all_thread_stacks();
++    }
++    return 0;
++}
++
++/* Started at process init when WINE_STACKDUMP=1: creating the file /tmp/wine-stackdump makes
++ * this process print the stacks of all its threads. */
++void start_stack_watchdog(void)
++{
++    HANDLE thread;
++
++    if (NtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), (PRTL_THREAD_START_ROUTINE)stack_watchdog_thread,
++                          NULL, THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, 0, 0, 0, NULL ))
++        ERR( "could not start the stack dump thread\n" );
++    else
++        NtClose( thread );
++}
++
+ /******************************************************************************
+  *      RtlpWaitForCriticalSection   (NTDLL.@)
+  */
+@@ -386,7 +491,7 @@
+ 
+         ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
+              crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
+-        if (InterlockedIncrement( &dumps ) <= 3)
++        if (InterlockedIncrement( &dumps ) <= 6)
+         {
+             dump_thread_stack( "owner", HandleToULong( crit->OwningThread ) );
+             dump_thread_stack( "waiting", GetCurrentThreadId() );
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4794,6 +4794,10 @@
+ 
+         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
+         if (port) process_breakpoint();
++        {
++            WCHAR dump_env[16];
++            if (get_env( L"WINE_STACKDUMP", dump_env, sizeof(dump_env) ) && dump_env[0] == L'1') start_stack_watchdog();
++        }
+     }
+     else
+     {
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -88,6 +88,7 @@
+ 
+ /* init routines */
+ extern void loader_init( CONTEXT *context, void **entry );
++extern void start_stack_watchdog(void);
+ extern void version_init(void);
+ extern void debug_init(void);
+ extern void actctx_init(void);
