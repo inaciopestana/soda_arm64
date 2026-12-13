@@ -1,0 +1,191 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -1631,6 +1631,7 @@
+     IExpressionAnimation *scale_expression;
+     IExpressionAnimation *offset_expression;
+     IExpressionAnimation *center_expression;
++    IExpressionAnimation *size_expression;
+     IExpressionAnimation *component_expressions[11];
+     struct Vector2 anchor_point;
+     struct Vector2 relative_size_adjustment;
+@@ -1763,6 +1764,7 @@
+         if (impl->scale_expression) IExpressionAnimation_Release( impl->scale_expression );
+         if (impl->offset_expression) IExpressionAnimation_Release( impl->offset_expression );
+         if (impl->center_expression) IExpressionAnimation_Release( impl->center_expression );
++        if (impl->size_expression) IExpressionAnimation_Release( impl->size_expression );
+         if (impl->clip) ICompositionClip_Release( impl->clip );
+         if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
+         EnterCriticalSection(&visual_graph_cs);
+@@ -1961,6 +1963,7 @@
+     if (!wcscmp( property, L"Scale" )) binding = &impl->scale_expression;
+     else if (!wcscmp( property, L"Offset" )) binding = &impl->offset_expression;
+     else if (!wcscmp( property, L"CenterPoint" )) binding = &impl->center_expression;
++    else if (!wcscmp( property, L"Size" )) binding = &impl->size_expression;
+     if (binding)
+     {
+         if (*binding) IExpressionAnimation_Release( *binding );
+@@ -2008,6 +2011,7 @@
+     else if (!wcscmp( property, L"Scale" )) binding = &impl->scale_expression;
+     else if (!wcscmp( property, L"Offset" )) binding = &impl->offset_expression;
+     else if (!wcscmp( property, L"CenterPoint" )) binding = &impl->center_expression;
++    else if (!wcscmp( property, L"Size" )) binding = &impl->size_expression;
+     if (binding && *binding)
+     {
+         IExpressionAnimation_Release( *binding );
+@@ -4854,6 +4858,135 @@
+     return S_OK;
+ }
+ 
++static HRESULT expression_object_vector( ICompositionObject *object,
++        const WCHAR *property, UINT length, struct Vector3 *value )
++{
++    ICompositionPropertySet *properties;
++    IVisual *visual;
++    enum CompositionGetValueStatus status = CompositionGetValueStatus_NotFound;
++    struct Vector2 vector2;
++    WCHAR name[64];
++    HSTRING key;
++    HRESULT hr = E_NOTIMPL;
++
++    if (length < ARRAY_SIZE(name))
++    {
++        memcpy( name, property, length * sizeof(WCHAR) );
++        name[length] = 0;
++        if (SUCCEEDED(ICompositionObject_QueryInterface( object, &IID_IVisual, (void **)&visual )))
++        {
++            if (visual->lpVtbl == &visual_vtbl)
++            {
++                struct sprite_visual *impl = sprite_visual_from_IVisual( visual );
++
++                if (!wcsicmp( name, L"Size" ))
++                {
++                    value->X = impl->size.X;
++                    value->Y = impl->size.Y;
++                    value->Z = 0.0f;
++                    hr = S_OK;
++                }
++                else if (!wcsicmp( name, L"Offset" )) { *value = impl->offset; hr = S_OK; }
++                else if (!wcsicmp( name, L"Scale" )) { *value = impl->scale; hr = S_OK; }
++                else if (!wcsicmp( name, L"CenterPoint" )) { *value = impl->center_point; hr = S_OK; }
++            }
++            IVisual_Release( visual );
++            if (hr != E_NOTIMPL) return hr;
++        }
++    }
++    if (FAILED(hr = ICompositionObject_get_Properties( object, &properties ))) return hr;
++    if (!properties) return E_NOTIMPL;
++    if (SUCCEEDED(hr = WindowsCreateString( property, length, &key )))
++    {
++        hr = ICompositionPropertySet_TryGetVector3( properties, key, value, &status );
++        if (SUCCEEDED(hr) && status != CompositionGetValueStatus_Succeeded)
++        {
++            hr = ICompositionPropertySet_TryGetVector2( properties, key, &vector2, &status );
++            if (SUCCEEDED(hr) && status == CompositionGetValueStatus_Succeeded)
++            {
++                value->X = vector2.X;
++                value->Y = vector2.Y;
++                value->Z = 0.0f;
++            }
++        }
++        WindowsDeleteString( key );
++        if (SUCCEEDED(hr) && status != CompositionGetValueStatus_Succeeded) hr = E_NOTIMPL;
++    }
++    ICompositionPropertySet_Release( properties );
++    return hr;
++}
++
++static HRESULT expression_reference_vector( struct expression_animation *impl, ICompositionObject *target,
++        const WCHAR *cursor, struct Vector3 *value )
++{
++    struct expression_animation_reference *reference;
++    const WCHAR *name = cursor, *property, *end;
++    UINT key_length;
++
++    while (expression_identifier_char( *cursor )) ++cursor;
++    key_length = cursor - name;
++    if (!key_length || *cursor != '.') return E_NOTIMPL;
++    property = ++cursor;
++    while (expression_identifier_char( *cursor ) || *cursor == '.') ++cursor;
++    end = cursor;
++    expression_skip_space( &cursor );
++    if (end == property || *cursor) return E_NOTIMPL;
++    if (key_length == 4 && !wcsnicmp( name, L"this", 4 ) && end - property > 7 &&
++            !wcsnicmp( property, L"target.", 7 ))
++        return target ? expression_object_vector( target, property + 7, end - property - 7, value ) : E_NOTIMPL;
++    LIST_FOR_EACH_ENTRY( reference, &impl->references, struct expression_animation_reference, entry )
++    {
++        UINT length;
++        const WCHAR *stored = WindowsGetStringRawBuffer( reference->key, &length );
++        if (length == key_length && !wcsncmp( stored, name, length ))
++            return expression_object_vector( reference->object, property, end - property, value );
++    }
++    return E_NOTIMPL;
++}
++
++/* Vector2(a, b), Vector3(a, b, c) or a plain reference to a vector property (key.Property). */
++static HRESULT expression_animation_get_vector_for_target( IExpressionAnimation *animation,
++        ICompositionObject *target, struct Vector3 *value )
++{
++    struct expression_animation *impl;
++    struct Vector3 result = {0};
++    FLOAT *components[3] = {&result.X, &result.Y, &result.Z};
++    const WCHAR *cursor;
++    UINT count, i;
++    HRESULT hr;
++
++    if (animation->lpVtbl != &expression_animation_vtbl) return E_NOINTERFACE;
++    impl = impl_from_IExpressionAnimation( animation );
++    cursor = WindowsGetStringRawBuffer( impl->expression, NULL );
++    expression_skip_space( &cursor );
++    if (!wcsncmp( cursor, L"Vector3", 7 )) count = 3;
++    else if (!wcsncmp( cursor, L"Vector2", 7 )) count = 2;
++    else return expression_reference_vector( impl, target, cursor, value );
++    cursor += 7;
++    expression_skip_space( &cursor );
++    if (*cursor++ != '(') return E_NOTIMPL;
++    for (i = 0; i < count; ++i)
++    {
++        if (FAILED(hr = expression_scalar( impl, target, &cursor, components[i] ))) return hr;
++        expression_skip_space( &cursor );
++        if (*cursor++ != (i + 1 < count ? ',' : ')')) return E_NOTIMPL;
++    }
++    expression_skip_space( &cursor );
++    if (*cursor) return E_NOTIMPL;
++    *value = result;
++    return S_OK;
++}
++
++static void expression_report_unsupported( IExpressionAnimation *animation, const WCHAR *property, HRESULT hr )
++{
++    static LONG reported;
++
++    if (animation->lpVtbl != &expression_animation_vtbl || reported >= 16) return;
++    if (InterlockedIncrement( &reported ) > 16) return;
++    FIXME( "unsupported %s expression %s, hr %#lx.\n", debugstr_w( property ),
++            debugstr_hstring( impl_from_IExpressionAnimation( animation )->expression ), hr );
++}
++
+ struct animation_boolean_parameter
+ {
+     struct animation_boolean_parameter *next;
+@@ -12122,6 +12255,19 @@
+         expression_animation_get_vector( impl->offset_expression, &impl->offset );
+     if (impl->center_expression)
+         expression_animation_get_vector( impl->center_expression, &impl->center_point );
++    if (impl->size_expression)
++    {
++        struct Vector3 size_value;
++        HRESULT size_hr = expression_animation_get_vector_for_target( impl->size_expression,
++                &impl->ICompositionObject_iface, &size_value );
++
++        if (SUCCEEDED(size_hr))
++        {
++            impl->size.X = size_value.X;
++            impl->size.Y = size_value.Y;
++        }
++        else expression_report_unsupported( impl->size_expression, L"Size", size_hr );
++    }
+     for (i = 0; i < ARRAY_SIZE(visual_components); ++i)
+         if (impl->component_expressions[i])
+             expression_animation_evaluate_scalar( impl->component_expressions[i], &impl->ICompositionObject_iface,
