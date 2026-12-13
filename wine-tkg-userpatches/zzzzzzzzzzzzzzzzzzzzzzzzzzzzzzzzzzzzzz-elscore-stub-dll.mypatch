@@ -1,0 +1,102 @@
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -2801,6 +2801,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/dxtrans)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2/tests)
++WINE_CONFIG_MAKEFILE(dlls/elscore)
+ WINE_CONFIG_MAKEFILE(dlls/esent)
+ WINE_CONFIG_MAKEFILE(dlls/evr)
+ WINE_CONFIG_MAKEFILE(dlls/evr/tests)
+diff --git a/dlls/elscore/Makefile.in b/dlls/elscore/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/dlls/elscore/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = elscore.dll
++IMPORTLIB = elscore
++
++SOURCES = \
++	elscore.c
+diff --git a/dlls/elscore/elscore.c b/dlls/elscore/elscore.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/elscore/elscore.c
+@@ -0,0 +1,66 @@
++/*
++ * Extended Linguistic Services (elscore.dll)
++ *
++ * No linguistic service is available: every entry point reports that the
++ * operation is not supported, which is what callers such as the Office
++ * rich edit control expect when the services cannot be used.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(elscore);
++
++HRESULT WINAPI MappingGetServices( void *options, void **services, DWORD *count )
++{
++    FIXME( "options %p, services %p, count %p: no services available.\n", options, services, count );
++
++    if (services) *services = NULL;
++    if (count) *count = 0;
++    return E_NOTIMPL;
++}
++
++DWORD WINAPI MappingFreeServices( void *services )
++{
++    TRACE( "services %p\n", services );
++    return ERROR_SUCCESS;
++}
++
++HRESULT WINAPI MappingRecognizeText( void *service, const WCHAR *text, DWORD length, DWORD index,
++                                     void *options, void *bag )
++{
++    FIXME( "service %p, text %p, length %lu, index %lu, options %p, bag %p: stub.\n",
++           service, text, length, index, options, bag );
++    return E_NOTIMPL;
++}
++
++HRESULT WINAPI MappingDoAction( void *bag, DWORD index, const WCHAR *action )
++{
++    FIXME( "bag %p, index %lu, action %p: stub.\n", bag, index, action );
++    return E_NOTIMPL;
++}
++
++DWORD WINAPI MappingFreePropertyBag( void *bag )
++{
++    TRACE( "bag %p\n", bag );
++    return ERROR_SUCCESS;
++}
+diff --git a/dlls/elscore/elscore.spec b/dlls/elscore/elscore.spec
+new file mode 100644
+--- /dev/null
++++ b/dlls/elscore/elscore.spec
+@@ -0,0 +1,5 @@
++@ stdcall MappingDoAction(ptr long wstr)
++@ stdcall MappingFreePropertyBag(ptr)
++@ stdcall MappingFreeServices(ptr)
++@ stdcall MappingGetServices(ptr ptr ptr)
++@ stdcall MappingRecognizeText(ptr wstr long long ptr ptr)
