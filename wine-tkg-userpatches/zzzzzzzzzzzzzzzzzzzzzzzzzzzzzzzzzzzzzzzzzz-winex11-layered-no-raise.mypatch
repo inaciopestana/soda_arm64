@@ -1,7 +1,15 @@
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
-@@ -2628,6 +2628,13 @@
+@@ -28,6 +28,7 @@
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <stdio.h>
+ #include <unistd.h>
+ 
+@@ -2628,6 +2629,13 @@
          while (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
              prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
          if (!prev) above = TRUE;  /* top child */
@@ -15,10 +23,69 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
          /* should use stack_mode Below but most window managers don't get it right */
          /* and Above with a sibling doesn't work so well either, so we ignore it */
      }
-@@ -3906,6 +3913,21 @@
+@@ -3906,6 +3914,81 @@
      }
  }
  
++static void collect_layered_order( HWND parent, Window anchor, Window **list, unsigned int *count,
++                                   unsigned int *capacity )
++{
++    HWND child;
++
++    for (child = NtUserGetWindowRelative( parent, GW_CHILD ); child;
++         child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
++    {
++        Window window = None;
++
++        if (!is_layered_child_visible( child )) continue;
++        if ((NtUserGetWindowLongW( child, GWL_EXSTYLE ) & WS_EX_LAYERED) &&
++            (window = X11DRV_get_whole_window( child )) && window != anchor)
++        {
++            unsigned int i, pos = 0;
++
++            if (*count == *capacity)
++            {
++                Window *new_list = realloc( *list, (*capacity + 16) * sizeof(**list) );
++                if (!new_list) return;
++                *list = new_list;
++                *capacity += 16;
++            }
++            for (i = 0; i < *count; i++) if ((*list)[i] == anchor) { pos = i + 1; break; }
++            memmove( *list + pos + 1, *list + pos, (*count - pos) * sizeof(**list) );
++            (*list)[pos] = window;
++            (*count)++;
++        }
++        collect_layered_order( child, window ? window : anchor, list, count, capacity );
++    }
++}
++
++/* Same result as restack_layered_children(), but only touches the X stack when it is out of order. */
++static BOOL layered_stack_in_order( Display *display, HWND parent, Window anchor )
++{
++    Window *order = NULL, *children = NULL, root, xparent;
++    unsigned int order_count = 0, order_capacity = 0, count = 0, i, j, last = 0;
++    BOOL ok = TRUE, found_anchor = FALSE;
++
++    collect_layered_order( parent, anchor, &order, &order_count, &order_capacity );
++    if (!order_count) goto done;
++    X11DRV_expect_error( display, host_window_error, NULL );
++    ok = XQueryTree( display, root_window, &root, &xparent, &children, &count );
++    if (X11DRV_check_error()) ok = FALSE;
++    if (!ok) goto done;
++    for (i = 0; i < count; i++) if (children[i] == anchor) { found_anchor = TRUE; last = i; break; }
++    if (!found_anchor) { ok = FALSE; goto done; }
++    for (j = 0; j < order_count && ok; j++)
++    {
++        for (i = last + 1; i < count; i++) if (children[i] == order[j]) break;
++        if (i == count) ok = FALSE;
++        else last = i;
++    }
++done:
++    if (children) XFree( children );
++    free( order );
++    return ok;
++}
++
 +static void restack_layered_siblings( HWND hwnd )
 +{
 +    Display *display = x11drv_thread_data()->display;
@@ -28,6 +95,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    if (!parent || parent == NtUserGetDesktopWindow()) return;
 +    if (!is_layered_child_visible( parent )) return;
 +    if (!(anchor = get_layered_stack_window( display, parent ))) return;
++    if (layered_stack_in_order( display, parent, anchor )) return;
 +    X11DRV_expect_error( display, host_window_error, NULL );
 +    restack_layered_children( display, parent, anchor );
 +    if (X11DRV_check_error()) TRACE( "Layered child disappeared during restacking\n" );
@@ -37,7 +105,15 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
  static void sync_layered_children( HWND parent, BOOL repaint )
  {
      Display *display = x11drv_thread_data()->display;
-@@ -3932,6 +3954,7 @@
+@@ -3914,6 +3997,7 @@
+     if (!sync_layered_child_positions( parent, repaint )) return;
+     if (!is_layered_child_visible( parent )) return;
+     if (!(anchor = get_layered_stack_window( display, parent ))) return;
++    if (layered_stack_in_order( display, parent, anchor )) return;
+     X11DRV_expect_error( display, host_window_error, NULL );
+     restack_layered_children( display, parent, anchor );
+     if (X11DRV_check_error()) TRACE( "Layered child disappeared during restacking\n" );
+@@ -3932,6 +4016,7 @@
      UINT desired_state;
      struct window_rects old_rects;
      BOOL update_children, repaint_children, restore_window, is_managed, was_fullscreen, stage_office_popup = FALSE;
@@ -45,7 +121,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      BOOL activate = !(swp_flags & SWP_NOACTIVATE);
      BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
  
-@@ -4079,6 +4102,7 @@
+@@ -4079,6 +4164,7 @@
      release_win_data( data );
  
      if (update_children) sync_layered_children( hwnd, repaint_children );
