@@ -1,0 +1,221 @@
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -747,6 +747,8 @@
+     {0xaf843985,0x0444,0x4887,{0x8e,0x83,0xb4,0x0b,0x25,0x3f,0x82,0x2c}};
+ static const GUID layer_visual2_iid =
+     {0x98f9aeeb,0x6f23,0x49f1,{0x90,0xb1,0x1f,0x59,0xa1,0x4f,0xbc,0xe3}};
++static const GUID sprite_visual2_iid =
++    {0x588c9664,0x997a,0x4850,{0x91,0xfe,0x53,0xcb,0x58,0xf8,0x1c,0xe9}};
+ struct layer_visual_iface;
+ struct layer_visual_vtbl
+ {
+@@ -1702,6 +1704,9 @@
+         *out = &impl_from_ISpriteVisual(iface)->layer_iface;
+     else if (IsEqualGUID(iid, &layer_visual2_iid) && impl_from_ISpriteVisual(iface)->is_layer)
+         *out = &impl_from_ISpriteVisual(iface)->layer2_iface;
++    else if (IsEqualGUID(iid, &sprite_visual2_iid) && !impl_from_ISpriteVisual(iface)->is_redirect &&
++            !impl_from_ISpriteVisual(iface)->is_shape && !impl_from_ISpriteVisual(iface)->is_layer)
++        *out = &impl_from_ISpriteVisual(iface)->layer2_iface; /* ISpriteVisual2::Shadow has the same shape as ILayerVisual2::Shadow */
+     else if (IsEqualGUID(iid, &IID_IShapeVisual) && impl_from_ISpriteVisual(iface)->is_shape)
+         *out = &impl_from_ISpriteVisual(iface)->IShapeVisual_iface;
+     else if (IsEqualGUID(iid, &IID_ISpriteVisual) && !impl_from_ISpriteVisual(iface)->is_redirect &&
+@@ -8900,7 +8905,7 @@
+ 
+ DEFINE_COMPOSITOR2_CREATE_METHOD(CreateBackdropBrush)
+ DEFINE_COMPOSITOR2_CREATE_METHOD(CreateDistantLight)
+-DEFINE_COMPOSITOR2_CREATE_METHOD(CreateDropShadow)
++static HRESULT WINAPI compositor2_CreateDropShadow( struct compositor2_iface *iface, IInspectable **result );
+ static const GUID implicit_pair_iid = {0x3b9a274f,0x891d,0x5208,{0x96,0xbb,0xe3,0xf4,0x0c,0x80,0x9e,0x9b}};
+ static const GUID implicit_iterator_iid = {0x85924e77,0xfc46,0x5a0d,{0xbd,0xaf,0x46,0x3c,0x4f,0x86,0xc1,0x72}};
+ static const GUID implicit_iterable_iid = {0xc739c420,0x64b2,0x53f2,{0x89,0xb9,0x05,0x90,0x6a,0xba,0x7c,0xb0}};
+@@ -10219,6 +10224,29 @@
+     HRESULT (WINAPI *get_MappingMode)( struct gradient_iface *iface, INT32* value );
+     HRESULT (WINAPI *put_MappingMode)( struct gradient_iface *iface, INT32 value );
+ };
++static const GUID gradient_shadow_iid = {0xcb977c07, 0xa154, 0x4851, {0x85, 0xe7, 0xa8, 0x92, 0x4c, 0x84, 0xfa, 0xd8}};
++static const GUID gradient_shadow2_iid = {0x6c4218bc, 0x15b9, 0x4c2d, {0x8d, 0x4a, 0x07, 0x67, 0xdf, 0x11, 0x97, 0x7a}};
++static const GUID gradient_shadow_base_iid = {0x329e52e2, 0x4335, 0x49cc, {0xb1, 0x4a, 0x37, 0x78, 0x2d, 0x10, 0xf0, 0xc4}};
++struct gradient_shadow_vtbl
++{
++    GRADIENT_INSPECTABLE;
++    HRESULT (WINAPI *get_BlurRadius)( struct gradient_iface *iface, FLOAT *value );
++    HRESULT (WINAPI *put_BlurRadius)( struct gradient_iface *iface, FLOAT value );
++    HRESULT (WINAPI *get_Color)( struct gradient_iface *iface, struct Color *value );
++    HRESULT (WINAPI *put_Color)( struct gradient_iface *iface, struct Color value );
++    HRESULT (WINAPI *get_Mask)( struct gradient_iface *iface, IUnknown **value );
++    HRESULT (WINAPI *put_Mask)( struct gradient_iface *iface, IUnknown *value );
++    HRESULT (WINAPI *get_Offset)( struct gradient_iface *iface, struct Vector3 *value );
++    HRESULT (WINAPI *put_Offset)( struct gradient_iface *iface, struct Vector3 value );
++    HRESULT (WINAPI *get_Opacity)( struct gradient_iface *iface, FLOAT *value );
++    HRESULT (WINAPI *put_Opacity)( struct gradient_iface *iface, FLOAT value );
++};
++struct gradient_shadow2_vtbl
++{
++    GRADIENT_INSPECTABLE;
++    HRESULT (WINAPI *get_SourcePolicy)( struct gradient_iface *iface, INT32 *value );
++    HRESULT (WINAPI *put_SourcePolicy)( struct gradient_iface *iface, INT32 value );
++};
+ static const GUID gradient_stop_iid = {0x6f00ca92, 0xc801, 0x4e41, {0x9a, 0x8f, 0xa5, 0x3e, 0x20, 0xf5, 0x77, 0x78}};
+ struct gradient_stop_vtbl
+ {
+@@ -10277,10 +10305,10 @@
+     HRESULT (WINAPI *StopAnimation)( struct gradient_iface *, HSTRING );
+ };
+ struct gradient_closable_vtbl { GRADIENT_INSPECTABLE; HRESULT (WINAPI *Close)( struct gradient_iface * ); };
+-enum gradient_kind { GRADIENT_BRUSH, GRADIENT_STOP, GRADIENT_COLLECTION, GRADIENT_VIEW, GRADIENT_ITERATOR };
++enum gradient_kind { GRADIENT_BRUSH, GRADIENT_STOP, GRADIENT_COLLECTION, GRADIENT_SHADOW, GRADIENT_VIEW, GRADIENT_ITERATOR };
+ struct gradient_object
+ {
+-    struct gradient_iface primary, base, mapping, brush, object, closable, iterable;
++    struct gradient_iface primary, base, mapping, brush, object, closable, iterable, shadow2;
+     enum gradient_kind kind;
+     LONG ref, closed;
+     CRITICAL_SECTION lock;
+@@ -10294,9 +10322,15 @@
+     struct Vector2 start, end, anchor, center, translation, scale;
+     struct Matrix3x2 transform;
+     INT32 extend, interpolation, mapping_mode;
++    FLOAT blur_radius, shadow_opacity;
++    struct Vector3 shadow_offset;
++    INT32 source_policy;
++    IUnknown *mask;
+ };
+ static const struct gradient_linear_vtbl gradient_linear_vtbl;
+ static const struct gradient_stop_vtbl gradient_stop_vtbl;
++static const struct gradient_shadow_vtbl gradient_shadow_vtbl;
++static const struct gradient_shadow2_vtbl gradient_shadow2_vtbl;
+ static const struct gradient_vector_vtbl gradient_vector_vtbl;
+ static const struct gradient_view_vtbl gradient_view_vtbl;
+ static const struct gradient_iterator_vtbl gradient_iterator_vtbl;
+@@ -10319,6 +10353,7 @@
+         for (i = 0; i < impl->count; ++i) IUnknown_Release( (IUnknown *)impl->items[i] );
+         free( impl->items );
+         if (impl->stops) gradient_release( &impl->stops->primary );
++        if (impl->mask) IUnknown_Release( impl->mask );
+         if (impl->properties) ICompositionPropertySet_Release( impl->properties );
+         ICompositor_Release( impl->compositor );
+         DeleteCriticalSection( &impl->lock );
+@@ -10337,12 +10372,15 @@
+     else if (impl->kind == GRADIENT_BRUSH && IsEqualGUID( iid, &gradient_mapping_iid )) *out = &impl->mapping;
+     else if (impl->kind == GRADIENT_BRUSH && IsEqualGUID( iid, &IID_ICompositionBrush )) *out = &impl->brush;
+     else if (impl->kind == GRADIENT_STOP && IsEqualGUID( iid, &gradient_stop_iid )) *out = &impl->primary;
++    else if (impl->kind == GRADIENT_SHADOW && IsEqualGUID( iid, &gradient_shadow_iid )) *out = &impl->primary;
++    else if (impl->kind == GRADIENT_SHADOW && IsEqualGUID( iid, &gradient_shadow2_iid )) *out = &impl->shadow2;
++    else if (impl->kind == GRADIENT_SHADOW && IsEqualGUID( iid, &gradient_shadow_base_iid )) *out = &impl->brush;
+     else if (impl->kind == GRADIENT_COLLECTION && (IsEqualGUID( iid, &gradient_collection_iid ) || IsEqualGUID( iid, &gradient_vector_iid ))) *out = &impl->primary;
+     else if (impl->kind == GRADIENT_VIEW && IsEqualGUID( iid, &gradient_view_iid )) *out = &impl->primary;
+     else if ((impl->kind == GRADIENT_COLLECTION || impl->kind == GRADIENT_VIEW) && IsEqualGUID( iid, &gradient_iterable_iid )) *out = &impl->iterable;
+     else if (impl->kind == GRADIENT_ITERATOR && IsEqualGUID( iid, &gradient_iterator_iid )) *out = &impl->primary;
+-    else if (impl->kind <= GRADIENT_COLLECTION && IsEqualGUID( iid, &IID_ICompositionObject )) *out = &impl->object;
+-    else if (impl->kind <= GRADIENT_COLLECTION && IsEqualGUID( iid, &IID_IClosable )) *out = &impl->closable;
++    else if (impl->kind <= GRADIENT_SHADOW && IsEqualGUID( iid, &IID_ICompositionObject )) *out = &impl->object;
++    else if (impl->kind <= GRADIENT_SHADOW && IsEqualGUID( iid, &IID_IClosable )) *out = &impl->closable;
+     else return E_NOINTERFACE;
+     gradient_addref( iface );
+     return S_OK;
+@@ -10350,23 +10388,24 @@
+ static HRESULT WINAPI gradient_iids( struct gradient_iface *iface, ULONG *count, IID **ids )
+ {
+     struct gradient_object *impl = iface->owner;
+-    IID supported[7];
++    IID supported[8];
+     ULONG n = 0;
+     if (!count || !ids) return E_POINTER;
+     *count = 0; *ids = NULL;
+     if (impl->kind == GRADIENT_BRUSH) { supported[n++] = gradient_linear_iid; supported[n++] = gradient_gradient_iid; supported[n++] = gradient_mapping_iid; supported[n++] = IID_ICompositionBrush; }
+     else if (impl->kind == GRADIENT_STOP) supported[n++] = gradient_stop_iid;
++    else if (impl->kind == GRADIENT_SHADOW) { supported[n++] = gradient_shadow_iid; supported[n++] = gradient_shadow2_iid; supported[n++] = gradient_shadow_base_iid; }
+     else if (impl->kind == GRADIENT_COLLECTION) { supported[n++] = gradient_collection_iid; supported[n++] = gradient_vector_iid; supported[n++] = gradient_iterable_iid; }
+     else if (impl->kind == GRADIENT_VIEW) { supported[n++] = gradient_view_iid; supported[n++] = gradient_iterable_iid; }
+     else supported[n++] = gradient_iterator_iid;
+-    if (impl->kind <= GRADIENT_COLLECTION) { supported[n++] = IID_ICompositionObject; supported[n++] = IID_IClosable; }
++    if (impl->kind <= GRADIENT_SHADOW) { supported[n++] = IID_ICompositionObject; supported[n++] = IID_IClosable; }
+     if (!(*ids = CoTaskMemAlloc( n * sizeof(**ids) ))) return E_OUTOFMEMORY;
+     memcpy( *ids, supported, n * sizeof(**ids) ); *count = n;
+     return S_OK;
+ }
+ static HRESULT WINAPI gradient_name( struct gradient_iface *iface, HSTRING *name )
+ {
+-    static const WCHAR *names[] = {L"Windows.UI.Composition.CompositionLinearGradientBrush", L"Windows.UI.Composition.CompositionColorGradientStop", L"Windows.UI.Composition.CompositionColorGradientStopCollection", L"Windows.Foundation.Collections.IVectorView`1<Windows.UI.Composition.CompositionColorGradientStop>", L"Windows.Foundation.Collections.IIterator`1<Windows.UI.Composition.CompositionColorGradientStop>"};
++    static const WCHAR *names[] = {L"Windows.UI.Composition.CompositionLinearGradientBrush", L"Windows.UI.Composition.CompositionColorGradientStop", L"Windows.UI.Composition.CompositionColorGradientStopCollection", L"Windows.UI.Composition.DropShadow", L"Windows.Foundation.Collections.IVectorView`1<Windows.UI.Composition.CompositionColorGradientStop>", L"Windows.Foundation.Collections.IIterator`1<Windows.UI.Composition.CompositionColorGradientStop>"};
+     if (!name) return E_POINTER;
+     return WindowsCreateString( names[iface->owner->kind], wcslen( names[iface->owner->kind] ), name );
+ }
+@@ -10392,6 +10431,34 @@
+ GRADIENT_PROPERTY( ExtendMode, INT32, extend )
+ GRADIENT_PROPERTY( InterpolationSpace, INT32, interpolation )
+ GRADIENT_PROPERTY( MappingMode, INT32, mapping_mode )
++GRADIENT_PROPERTY( BlurRadius, FLOAT, blur_radius )
++GRADIENT_PROPERTY( ShadowOffset, struct Vector3, shadow_offset )
++GRADIENT_PROPERTY( ShadowOpacity, FLOAT, shadow_opacity )
++GRADIENT_PROPERTY( SourcePolicy, INT32, source_policy )
++static HRESULT WINAPI gradient_get_Mask( struct gradient_iface *iface, IUnknown **value )
++{
++    struct gradient_object *impl = iface->owner;
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    EnterCriticalSection( &impl->lock );
++    if ((*value = impl->mask)) IUnknown_AddRef( *value );
++    LeaveCriticalSection( &impl->lock );
++    return S_OK;
++}
++static HRESULT WINAPI gradient_put_Mask( struct gradient_iface *iface, IUnknown *value )
++{
++    struct gradient_object *impl = iface->owner;
++    IUnknown *previous;
++    if (impl->closed) return RO_E_CLOSED;
++    if (value) IUnknown_AddRef( value );
++    EnterCriticalSection( &impl->lock );
++    previous = impl->mask;
++    impl->mask = value;
++    LeaveCriticalSection( &impl->lock );
++    if (previous) IUnknown_Release( previous );
++    gradient_changed( impl );
++    return S_OK;
++}
+ static HRESULT WINAPI gradient_get_RotationAngleInDegrees( struct gradient_iface *iface, FLOAT *value )
+ { HRESULT hr = gradient_get_RotationAngle( iface, value ); if (SUCCEEDED(hr)) *value *= 57.29577951308232f; return hr; }
+ static HRESULT WINAPI gradient_put_RotationAngleInDegrees( struct gradient_iface *iface, FLOAT value )
+@@ -10599,6 +10666,8 @@
+ static const struct gradient_stop_vtbl gradient_stop_vtbl = {GRADIENT_FORWARD, gradient_get_Color, gradient_put_Color, gradient_get_StopOffset, gradient_put_StopOffset};
+ static const struct gradient_gradient_vtbl gradient_gradient_vtbl = {GRADIENT_FORWARD, gradient_get_AnchorPoint, gradient_put_AnchorPoint, gradient_get_CenterPoint, gradient_put_CenterPoint, gradient_get_ColorStops, gradient_get_ExtendMode, gradient_put_ExtendMode, gradient_get_InterpolationSpace, gradient_put_InterpolationSpace, gradient_get_Offset, gradient_put_Offset, gradient_get_RotationAngle, gradient_put_RotationAngle, gradient_get_RotationAngleInDegrees, gradient_put_RotationAngleInDegrees, gradient_get_Scale, gradient_put_Scale, gradient_get_TransformMatrix, gradient_put_TransformMatrix};
+ static const struct gradient_mapping_vtbl gradient_mapping_vtbl = {GRADIENT_FORWARD, gradient_get_MappingMode, gradient_put_MappingMode};
++static const struct gradient_shadow_vtbl gradient_shadow_vtbl = {GRADIENT_FORWARD, gradient_get_BlurRadius, gradient_put_BlurRadius, gradient_get_Color, gradient_put_Color, gradient_get_Mask, gradient_put_Mask, gradient_get_ShadowOffset, gradient_put_ShadowOffset, gradient_get_ShadowOpacity, gradient_put_ShadowOpacity};
++static const struct gradient_shadow2_vtbl gradient_shadow2_vtbl = {GRADIENT_FORWARD, gradient_get_SourcePolicy, gradient_put_SourcePolicy};
+ static const struct gradient_inspectable_vtbl gradient_brush_vtbl = {GRADIENT_FORWARD};
+ static const struct gradient_object_vtbl gradient_object_vtbl = {GRADIENT_FORWARD, gradient_get_Compositor, gradient_get_Dispatcher, gradient_get_Properties, gradient_StartAnimation, gradient_StopAnimation};
+ static const struct gradient_closable_vtbl gradient_closable_vtbl = {GRADIENT_FORWARD, gradient_Close};
+@@ -10614,10 +10683,12 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->kind = kind; impl->ref = 1; impl->compositor = compositor; ICompositor_AddRef( compositor );
+     InitializeCriticalSection( &impl->lock );
+-    impl->primary.owner = impl->base.owner = impl->mapping.owner = impl->brush.owner = impl->object.owner = impl->closable.owner = impl->iterable.owner = impl;
+-    impl->primary.lpVtbl = kind == GRADIENT_BRUSH ? (const void *)&gradient_linear_vtbl : kind == GRADIENT_STOP ? (const void *)&gradient_stop_vtbl : kind == GRADIENT_COLLECTION ? (const void *)&gradient_vector_vtbl : kind == GRADIENT_VIEW ? (const void *)&gradient_view_vtbl : (const void *)&gradient_iterator_vtbl;
++    impl->primary.owner = impl->base.owner = impl->mapping.owner = impl->brush.owner = impl->object.owner = impl->closable.owner = impl->iterable.owner = impl->shadow2.owner = impl;
++    impl->primary.lpVtbl = kind == GRADIENT_BRUSH ? (const void *)&gradient_linear_vtbl : kind == GRADIENT_STOP ? (const void *)&gradient_stop_vtbl : kind == GRADIENT_COLLECTION ? (const void *)&gradient_vector_vtbl : kind == GRADIENT_SHADOW ? (const void *)&gradient_shadow_vtbl : kind == GRADIENT_VIEW ? (const void *)&gradient_view_vtbl : (const void *)&gradient_iterator_vtbl;
+     impl->base.lpVtbl = &gradient_gradient_vtbl; impl->mapping.lpVtbl = &gradient_mapping_vtbl; impl->brush.lpVtbl = &gradient_brush_vtbl;
+     impl->object.lpVtbl = &gradient_object_vtbl; impl->closable.lpVtbl = &gradient_closable_vtbl; impl->iterable.lpVtbl = &gradient_iterable_vtbl;
++    impl->shadow2.lpVtbl = &gradient_shadow2_vtbl;
++    impl->blur_radius = 9; impl->shadow_opacity = 1; impl->color.A = 0xff; /* DropShadow defaults: BlurRadius 9, Opacity 1, black */
+     impl->end.X = impl->end.Y = impl->scale.X = impl->scale.Y = 1;
+     impl->transform.M11 = impl->transform.M22 = 1; impl->interpolation = 2; impl->mapping_mode = 1;
+     hr = composition_property_set_create( compositor, &impl->properties );
+@@ -10626,6 +10697,17 @@
+     *out = impl; return S_OK;
+ }
+ 
++static HRESULT WINAPI compositor2_CreateDropShadow( struct compositor2_iface *iface, IInspectable **result )
++{
++    struct gradient_object *object;
++    HRESULT hr;
++    if (!result) return E_POINTER;
++    *result = NULL;
++    hr = gradient_create( &impl_from_compositor2( iface )->ICompositor_iface, GRADIENT_SHADOW, &object );
++    if (SUCCEEDED(hr)) *result = (IInspectable *)&object->primary;
++    return hr;
++}
++
+ #define DEFINE_COMPOSITOR4_CREATE_METHOD(name) \
+     static HRESULT WINAPI compositor4_##name( struct compositor4_iface *iface, IInspectable **result ) \
+     { \
