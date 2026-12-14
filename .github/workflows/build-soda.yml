@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       quick_dlls:
-        description: 'aarch64 only: build, then publish only the windows.ui DLLs (skips packaging and runtime checks)'
+        description: 'aarch64 only: build, then publish only the windows.ui and wined3d DLLs (skips packaging and runtime checks)'
         required: false
         type: boolean
         default: false
@@ -4255,10 +4255,12 @@ jobs:
           out="/tmp/quick/$COMPONENT_NAME-windows-ui"
           strip_tool="$(command -v llvm-objcopy || true)"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            src="$files/lib/wine/$arch/windows.ui.dll"
-            test -f "$src"
-            install -Dm755 "$src" "$out/lib/wine/$arch/windows.ui.dll"
-            if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/$arch/windows.ui.dll" || true; fi
+            for dll in windows.ui.dll wined3d.dll; do
+              src="$files/lib/wine/$arch/$dll"
+              test -f "$src"
+              install -Dm755 "$src" "$out/lib/wine/$arch/$dll"
+              if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/$arch/$dll" || true; fi
+            done
           done
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
@@ -4274,15 +4276,17 @@ jobs:
           fi
           echo "runner: $runner"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            dst="$runner/lib/wine/$arch/windows.ui.dll"
-            test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
-            test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
-            cp -f "$here/lib/wine/$arch/windows.ui.dll" "$dst"
-            echo "ok $arch"
+            for dll in windows.ui.dll wined3d.dll; do
+              dst="$runner/lib/wine/$arch/$dll"
+              test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
+              test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
+              cp -f "$here/lib/wine/$arch/$dll" "$dst"
+              echo "ok $arch $dll"
+            done
           done
           EOS
           sed -i 's/^          //' "$out/install.sh"
-          ls -la "$out"/lib/wine/*/windows.ui.dll
+          ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll
 
       - name: upload windows.ui DLLs
         if: ${{ inputs.quick_dlls }}
