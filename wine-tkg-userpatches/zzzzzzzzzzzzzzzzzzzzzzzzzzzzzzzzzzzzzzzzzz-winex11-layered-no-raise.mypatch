@@ -23,7 +23,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
          /* should use stack_mode Below but most window managers don't get it right */
          /* and Above with a sibling doesn't work so well either, so we ignore it */
      }
-@@ -3906,6 +3914,81 @@
+@@ -3906,6 +3914,97 @@
      }
  }
  
@@ -76,9 +76,9 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    if (!found_anchor) { ok = FALSE; goto done; }
 +    for (j = 0; j < order_count && ok; j++)
 +    {
-+        for (i = last + 1; i < count; i++) if (children[i] == order[j]) break;
-+        if (i == count) ok = FALSE;
-+        else last = i;
++        /* the layers must sit right above the anchor, below any owned window's frame */
++        if (last + 1 >= count || children[last + 1] != order[j]) ok = FALSE;
++        else last++;
 +    }
 +done:
 +    if (children) XFree( children );
@@ -86,13 +86,11 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    return ok;
 +}
 +
-+static void restack_layered_siblings( HWND hwnd )
++static void restack_layered_tree( HWND parent )
 +{
 +    Display *display = x11drv_thread_data()->display;
-+    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
 +    Window anchor;
 +
-+    if (!parent || parent == NtUserGetDesktopWindow()) return;
 +    if (!is_layered_child_visible( parent )) return;
 +    if (!(anchor = get_layered_stack_window( display, parent ))) return;
 +    if (layered_stack_in_order( display, parent, anchor )) return;
@@ -102,10 +100,28 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    XFlush( display );
 +}
 +
++static void restack_layered_siblings( HWND hwnd )
++{
++    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
++
++    if (!parent || parent == NtUserGetDesktopWindow()) return;
++    restack_layered_tree( parent );
++}
++
++/* An owned window (dialog) was stacked by the window manager right above its owner's frame,
++ * which is where the owner's layered children are: put them back below it. */
++static void restack_owner_layers( HWND hwnd )
++{
++    HWND owner = hwnd;
++
++    while ((owner = NtUserGetWindowRelative( owner, GW_OWNER )))
++        restack_layered_tree( owner );
++}
++
  static void sync_layered_children( HWND parent, BOOL repaint )
  {
      Display *display = x11drv_thread_data()->display;
-@@ -3914,6 +3997,7 @@
+@@ -3914,6 +4013,7 @@
      if (!sync_layered_child_positions( parent, repaint )) return;
      if (!is_layered_child_visible( parent )) return;
      if (!(anchor = get_layered_stack_window( display, parent ))) return;
@@ -113,7 +129,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      X11DRV_expect_error( display, host_window_error, NULL );
      restack_layered_children( display, parent, anchor );
      if (X11DRV_check_error()) TRACE( "Layered child disappeared during restacking\n" );
-@@ -3932,6 +4016,7 @@
+@@ -3932,6 +4032,7 @@
      UINT desired_state;
      struct window_rects old_rects;
      BOOL update_children, repaint_children, restore_window, is_managed, was_fullscreen, stage_office_popup = FALSE;
@@ -121,7 +137,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      BOOL activate = !(swp_flags & SWP_NOACTIVATE);
      BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
  
-@@ -4079,6 +4164,7 @@
+@@ -4079,6 +4180,7 @@
      release_win_data( data );
  
      if (update_children) sync_layered_children( hwnd, repaint_children );
@@ -129,3 +145,16 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      if (restore_window)
          NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_NOCHILDREN );
      if (was_fullscreen) NtUserClipCursor( NULL );
+@@ -4294,7 +4396,11 @@
+         }
+         return 0;
+     case WM_X11DRV_SYNC_LAYERED_CHILD:
+-        if (lp) sync_layered_children( hwnd, wp );
++        if (lp)
++        {
++            sync_layered_children( hwnd, wp );
++            restack_owner_layers( hwnd );
++        }
+         else sync_layered_child( hwnd, wp );
+         return 0;
+     case WM_X11DRV_DELETE_TAB:
