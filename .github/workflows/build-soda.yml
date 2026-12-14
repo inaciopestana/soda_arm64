@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       quick_dlls:
-        description: 'aarch64 only: build, then publish only the windows.ui and wined3d DLLs (skips packaging and runtime checks)'
+        description: 'aarch64 only: build, then publish only the windows.ui, wined3d and winex11 binaries (skips packaging and runtime checks)'
         required: false
         type: boolean
         default: false
@@ -4262,6 +4262,10 @@ jobs:
               if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/$arch/$dll" || true; fi
             done
           done
+          src="$files/lib/wine/aarch64-unix/winex11.so"
+          test -f "$src"
+          install -Dm755 "$src" "$out/lib/wine/aarch64-unix/winex11.so"
+          if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/winex11.so" || true; fi
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
           # usage: bash install.sh [runner dir]
@@ -4284,6 +4288,11 @@ jobs:
               echo "ok $arch $dll"
             done
           done
+          dst="$runner/lib/wine/aarch64-unix/winex11.so"
+          test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
+          test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
+          cp -f "$here/lib/wine/aarch64-unix/winex11.so" "$dst"
+          echo "ok aarch64-unix winex11.so"
           EOS
           sed -i 's/^          //' "$out/install.sh"
           ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll

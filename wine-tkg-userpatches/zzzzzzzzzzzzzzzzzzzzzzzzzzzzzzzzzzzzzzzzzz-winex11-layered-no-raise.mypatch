@@ -1,0 +1,55 @@
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -2628,6 +2628,13 @@
+         while (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
+             prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
+         if (!prev) above = TRUE;  /* top child */
++        /* A layered child lives in a root X window, but must never be raised above the
++         * window manager frames: restack_layered_children() places it above its owner. */
++        if (above)
++        {
++            HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
++            if (parent && parent != NtUserGetDesktopWindow()) above = FALSE;
++        }
+         /* should use stack_mode Below but most window managers don't get it right */
+         /* and Above with a sibling doesn't work so well either, so we ignore it */
+     }
+@@ -3906,6 +3913,21 @@
+     }
+ }
+ 
++static void restack_layered_siblings( HWND hwnd )
++{
++    Display *display = x11drv_thread_data()->display;
++    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
++    Window anchor;
++
++    if (!parent || parent == NtUserGetDesktopWindow()) return;
++    if (!is_layered_child_visible( parent )) return;
++    if (!(anchor = get_layered_stack_window( display, parent ))) return;
++    X11DRV_expect_error( display, host_window_error, NULL );
++    restack_layered_children( display, parent, anchor );
++    if (X11DRV_check_error()) TRACE( "Layered child disappeared during restacking\n" );
++    XFlush( display );
++}
++
+ static void sync_layered_children( HWND parent, BOOL repaint )
+ {
+     Display *display = x11drv_thread_data()->display;
+@@ -3932,6 +3954,7 @@
+     UINT desired_state;
+     struct window_rects old_rects;
+     BOOL update_children, repaint_children, restore_window, is_managed, was_fullscreen, stage_office_popup = FALSE;
++    BOOL layered_child = (ex_style & WS_EX_LAYERED) && (new_style & WS_CHILD);
+     BOOL activate = !(swp_flags & SWP_NOACTIVATE);
+     BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+ 
+@@ -4079,6 +4102,7 @@
+     release_win_data( data );
+ 
+     if (update_children) sync_layered_children( hwnd, repaint_children );
++    else if (layered_child) restack_layered_siblings( hwnd );
+     if (restore_window)
+         NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_NOCHILDREN );
+     if (was_fullscreen) NtUserClipCursor( NULL );
