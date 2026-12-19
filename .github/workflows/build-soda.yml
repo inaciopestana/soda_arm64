@@ -4266,6 +4266,10 @@ jobs:
           test -f "$src"
           install -Dm755 "$src" "$out/lib/wine/aarch64-unix/winex11.so"
           if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/winex11.so" || true; fi
+          src="$files/lib/wine/aarch64-unix/ntdll.so"
+          test -f "$src"
+          install -Dm755 "$src" "$out/lib/wine/aarch64-unix/ntdll.so"
+          if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/ntdll.so" || true; fi
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
           # usage: bash install.sh [runner dir]
@@ -4293,6 +4297,11 @@ jobs:
           test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
           cp -f "$here/lib/wine/aarch64-unix/winex11.so" "$dst"
           echo "ok aarch64-unix winex11.so"
+          dst="$runner/lib/wine/aarch64-unix/ntdll.so"
+          test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
+          test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
+          cp -f "$here/lib/wine/aarch64-unix/ntdll.so" "$dst"
+          echo "ok aarch64-unix ntdll.so"
           EOS
           sed -i 's/^          //' "$out/install.sh"
           ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll "$out"/lib/wine/*/ntdll.dll "$out"/lib/wine/*/d2d1.dll
