@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       quick_dlls:
-        description: 'aarch64 only: build, then publish only the windows.ui, wined3d, ntdll and winex11 binaries (skips packaging and runtime checks)'
+        description: 'aarch64 only: build, then publish only the windows.ui, wined3d, ntdll, d2d1 and winex11 binaries (skips packaging and runtime checks)'
         required: false
         type: boolean
         default: false
@@ -4255,7 +4255,7 @@ jobs:
           out="/tmp/quick/$COMPONENT_NAME-windows-ui"
           strip_tool="$(command -v llvm-objcopy || true)"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            for dll in windows.ui.dll wined3d.dll ntdll.dll; do
+            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll; do
               src="$files/lib/wine/$arch/$dll"
               test -f "$src"
               install -Dm755 "$src" "$out/lib/wine/$arch/$dll"
@@ -4280,7 +4280,7 @@ jobs:
           fi
           echo "runner: $runner"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            for dll in windows.ui.dll wined3d.dll ntdll.dll; do
+            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll; do
               dst="$runner/lib/wine/$arch/$dll"
               test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
               test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
@@ -4295,7 +4295,7 @@ jobs:
           echo "ok aarch64-unix winex11.so"
           EOS
           sed -i 's/^          //' "$out/install.sh"
-          ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll "$out"/lib/wine/*/ntdll.dll
+          ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll "$out"/lib/wine/*/ntdll.dll "$out"/lib/wine/*/d2d1.dll
 
       - name: upload windows.ui DLLs
         if: ${{ inputs.quick_dlls }}
