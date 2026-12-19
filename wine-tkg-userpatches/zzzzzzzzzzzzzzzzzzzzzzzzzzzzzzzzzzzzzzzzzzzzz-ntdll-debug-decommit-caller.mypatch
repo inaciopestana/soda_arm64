@@ -1,0 +1,65 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5794,6 +5794,21 @@
+         return result.virtual_free.status;
+     }
+ 
++#ifdef __aarch64__
++    if ((type & MEM_DECOMMIT) && size >= 0x300000 && size <= 0x500000)
++    {
++        static LONG dbg_decommit_count;
++        if (__sync_add_and_fetch( &dbg_decommit_count, 1 ) <= 60)
++        {
++            ULONG64 c[8];
++            debug_get_syscall_caller( c, ARRAY_SIZE(c) );
++            ERR( "decommit-caller addr %p size %08lx: %p %p %p %p %p %p %p %p\n", addr, size,
++                 (void *)c[0], (void *)c[1], (void *)c[2], (void *)c[3],
++                 (void *)c[4], (void *)c[5], (void *)c[6], (void *)c[7] );
++        }
++    }
++#endif
++
+     /* Fix the parameters */
+ 
+     if (size) size = ROUND_SIZE( addr, size, page_mask );
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -214,6 +214,23 @@
+ C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
+ 
+ 
++/* diagnostic: return address chain of the Windows code that issued the current syscall */
++void debug_get_syscall_caller( ULONG64 *out, unsigned int count )
++{
++    struct syscall_frame *frame = get_syscall_frame();
++    ULONG64 fp = frame->fp;
++    unsigned int i = 0;
++
++    out[i++] = frame->pc;
++    out[i++] = frame->lr;
++    while (i < count && fp && !(fp & 7) && virtual_check_buffer_for_read( (void *)fp, 16 ))
++    {
++        out[i++] = ((ULONG64 *)fp)[1];
++        fp = ((ULONG64 *)fp)[0];
++    }
++    while (i < count) out[i++] = 0;
++}
++
+ /***********************************************************************
+  *           context_init_empty_xstate
+  *
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -323,6 +323,9 @@
+ extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
+ extern void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
+ extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
++#ifdef __aarch64__
++extern void debug_get_syscall_caller( ULONG64 *out, unsigned int count );
++#endif
+ extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
+ extern SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T size );
+ extern NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZE_T size );
