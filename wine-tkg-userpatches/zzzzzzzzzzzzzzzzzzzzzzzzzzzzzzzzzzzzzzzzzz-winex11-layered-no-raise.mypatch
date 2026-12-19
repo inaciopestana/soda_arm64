@@ -23,7 +23,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
          /* should use stack_mode Below but most window managers don't get it right */
          /* and Above with a sibling doesn't work so well either, so we ignore it */
      }
-@@ -3906,20 +3914,128 @@
+@@ -3906,20 +3914,157 @@
      }
  }
  
@@ -108,13 +108,42 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    return ok;
 +}
 +
-+static void restack_layered_tree( HWND parent )
++/* Checking the stack order walks the whole window tree, which costs a server request per window.
++ * Windows that draw continuously change their position many times per second without changing
++ * the order, so the same layer tree is not checked again within a short interval. A focus change
++ * of an owned window (a dialog) always forces the check. */
++#define LAYERED_RESTACK_INTERVAL 100
++
++static BOOL layered_restack_throttled( HWND parent )
++{
++    static struct { HWND parent; UINT tick; } slots[16];
++    UINT now = NtGetTickCount();
++    unsigned int i, oldest = 0;
++
++    for (i = 0; i < ARRAY_SIZE(slots); i++)
++    {
++        if (slots[i].parent == parent)
++        {
++            if (now - slots[i].tick < LAYERED_RESTACK_INTERVAL) return TRUE;
++            slots[i].tick = now;
++            return FALSE;
++        }
++        if (now - slots[i].tick > now - slots[oldest].tick) oldest = i;
++    }
++    slots[oldest].parent = parent;
++    slots[oldest].tick = now;
++    return FALSE;
++}
++
++static void restack_layered_tree( HWND parent, BOOL force )
  {
      Display *display = x11drv_thread_data()->display;
      Window anchor;
 +    HWND top;
  
 -    if (!sync_layered_child_positions( parent, repaint )) return;
++    if (!force && layered_restack_throttled( parent )) return;
++
 +    /* All layers of a top-level window share one stack order: always work from the top-level,
 +     * or layers hosted by different intermediate windows would keep undoing each other. */
 +    while ((top = NtUserGetAncestor( parent, GA_PARENT )) && top != NtUserGetDesktopWindow()) parent = top;
@@ -132,7 +161,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
 +
 +    if (!parent || parent == NtUserGetDesktopWindow()) return;
-+    restack_layered_tree( parent );
++    restack_layered_tree( parent, FALSE );
 +}
 +
 +/* An owned window (dialog) was stacked by the window manager right above its owner's frame,
@@ -142,19 +171,19 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 +    HWND owner = hwnd;
 +
 +    while ((owner = NtUserGetWindowRelative( owner, GW_OWNER )))
-+        restack_layered_tree( owner );
++        restack_layered_tree( owner, TRUE );
 +}
 +
 +static void sync_layered_children( HWND parent, BOOL repaint )
 +{
 +    if (!sync_layered_child_positions( parent, repaint )) return;
-+    restack_layered_tree( parent );
++    restack_layered_tree( parent, FALSE );
 +}
 +
  
  /***********************************************************************
   *		WindowPosChanged   (X11DRV.@)
-@@ -3932,6 +4048,7 @@
+@@ -3932,6 +4077,7 @@
      UINT desired_state;
      struct window_rects old_rects;
      BOOL update_children, repaint_children, restore_window, is_managed, was_fullscreen, stage_office_popup = FALSE;
@@ -162,7 +191,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      BOOL activate = !(swp_flags & SWP_NOACTIVATE);
      BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
  
-@@ -4079,6 +4196,7 @@
+@@ -4079,6 +4225,7 @@
      release_win_data( data );
  
      if (update_children) sync_layered_children( hwnd, repaint_children );
@@ -170,7 +199,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      if (restore_window)
          NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_NOCHILDREN );
      if (was_fullscreen) NtUserClipCursor( NULL );
-@@ -4294,7 +4412,11 @@
+@@ -4294,7 +4441,11 @@
          }
          return 0;
      case WM_X11DRV_SYNC_LAYERED_CHILD:
