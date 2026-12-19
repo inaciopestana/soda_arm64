@@ -112,7 +112,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 + * Windows that draw continuously change their position many times per second without changing
 + * the order, so the same layer tree is not checked again within a short interval. A focus change
 + * of an owned window (a dialog) always forces the check. */
-+#define LAYERED_RESTACK_INTERVAL 100
++#define LAYERED_RESTACK_INTERVAL 400
 +
 +static BOOL layered_restack_throttled( HWND parent )
 +{
