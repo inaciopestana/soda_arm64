@@ -267,7 +267,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
          goto err;
      }
  
-@@ -6446,6 +6515,20 @@
+@@ -6446,6 +6515,19 @@
  
      if (!refcount)
      {
@@ -283,17 +283,15 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
 +            ID3D11Buffer_Release(device->shared_vb);
 +            ID3D11RasterizerState_Release(device->shared_rs);
 +        }
-+        device->shared_cs.DebugInfo->Spare[0] = 0;
 +        DeleteCriticalSection(&device->shared_cs);
          IDXGIDevice_Release(device->dxgi_device);
          ID2D1Factory1_Release(device->factory);
          d2d_device_indexed_objects_clear(&device->shaders);
-@@ -6692,6 +6775,8 @@
+@@ -6692,6 +6774,7 @@
      device->dxgi_device = dxgi_device;
      IDXGIDevice_AddRef(device->dxgi_device);
      device->allow_get_dxgi_device = allow_get_dxgi_device;
 +    InitializeCriticalSection(&device->shared_cs);
-+    device->shared_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": d2d_device.shared_cs");
  
      if (FAILED(hr = d2d_device_init_shape_shaders(device)))
          return hr;
