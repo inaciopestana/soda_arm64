@@ -1,0 +1,156 @@
+diff --git a/dlls/wined3d/context_gl.c b/dlls/wined3d/context_gl.c
+--- a/dlls/wined3d/context_gl.c
++++ b/dlls/wined3d/context_gl.c
+@@ -2658,17 +2658,107 @@
+     r->fence_id = fence_id;
+ }
+ 
++/* Small GL buffers are created and destroyed at a very high rate by applications
++ * that draw with Direct2D (every geometry draw needs a fresh vertex and index
++ * buffer). glGenBuffers() + glBufferStorage() + glDeleteBuffers() is expensive
++ * on the Adreno driver, so destroyed buffers are kept in a small pool and
++ * reused once the GPU is done with them. */
++#define WINED3D_BO_POOL_MAX_SIZE   (1024 * 1024)
++#define WINED3D_BO_POOL_MAX_TOTAL  (64 * 1024 * 1024)
++
++static size_t wined3d_bo_pool_round_size(size_t size)
++{
++    size_t r = 256;
++
++    if (size > WINED3D_BO_POOL_MAX_SIZE)
++        return size;
++    while (r < size)
++        r <<= 1;
++    return r;
++}
++
++static GLbitfield wined3d_bo_gl_storage_flags(GLbitfield flags)
++{
++    flags |= GL_DYNAMIC_STORAGE_BIT;
++    if (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))
++        flags |= GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
++    return flags;
++}
++
++static GLuint wined3d_bo_pool_take(struct wined3d_device_gl *device_gl, GLbitfield storage_flags, size_t rsize)
++{
++    GLuint id = 0;
++    unsigned int i;
++
++    EnterCriticalSection(&device_gl->allocator_cs);
++    for (i = 0; i < device_gl->bo_pool_count; ++i)
++    {
++        struct wined3d_bo_pool_entry *e = &device_gl->bo_pool[i];
++
++        if (e->size != rsize || e->flags != storage_flags || e->fence_id > device_gl->completed_fence_id)
++            continue;
++
++        id = e->id;
++        device_gl->bo_pool_bytes -= e->size;
++        *e = device_gl->bo_pool[--device_gl->bo_pool_count];
++        break;
++    }
++    LeaveCriticalSection(&device_gl->allocator_cs);
++
++    return id;
++}
++
++/* Returns true if the buffer was kept for reuse; the caller must not delete it then. */
++static bool wined3d_bo_pool_put(struct wined3d_device_gl *device_gl, const struct wined3d_bo_gl *bo)
++{
++    size_t rsize = wined3d_bo_pool_round_size(bo->size);
++    struct wined3d_bo_pool_entry *e;
++    bool kept = false;
++
++    if (rsize > WINED3D_BO_POOL_MAX_SIZE)
++        return false;
++
++    EnterCriticalSection(&device_gl->allocator_cs);
++    if (device_gl->bo_pool_count < ARRAY_SIZE(device_gl->bo_pool)
++            && device_gl->bo_pool_bytes + rsize <= WINED3D_BO_POOL_MAX_TOTAL)
++    {
++        e = &device_gl->bo_pool[device_gl->bo_pool_count++];
++        e->id = bo->id;
++        e->size = rsize;
++        e->flags = wined3d_bo_gl_storage_flags(bo->flags);
++        e->fence_id = bo->command_fence_id;
++        device_gl->bo_pool_bytes += rsize;
++        kept = true;
++    }
++    LeaveCriticalSection(&device_gl->allocator_cs);
++
++    return kept;
++}
++
+ /* We always have buffer storage here. */
+ GLuint wined3d_context_gl_allocate_vram_chunk_buffer(struct wined3d_context_gl *context_gl,
+         unsigned int pool, size_t size)
+ {
+     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
++    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
++    bool pooled = size <= WINED3D_BO_POOL_MAX_SIZE && context_gl->c.d3d_info->fences;
+     GLbitfield flags;
+     GLenum binding;
+     GLuint id = 0;
+ 
+     TRACE("context_gl %p, pool %u, size %Iu.\n", context_gl, pool, size);
+ 
++    flags = wined3d_bo_gl_storage_flags(wined3d_device_gl_get_memory_type_flags(pool));
++    if (pooled)
++    {
++        size = wined3d_bo_pool_round_size(size);
++        if ((id = wined3d_bo_pool_take(device_gl, flags, size)))
++        {
++            TRACE("Reusing buffer object %u.\n", id);
++            return id;
++        }
++    }
++
+     GL_EXTCALL(glGenBuffers(1, &id));
+     if (!id)
+     {
+@@ -2678,9 +2768,6 @@
+     binding = wined3d_device_gl_get_memory_type_binding(pool);
+     wined3d_context_gl_bind_bo(context_gl, binding, id);
+ 
+-    flags = wined3d_device_gl_get_memory_type_flags(pool) | GL_DYNAMIC_STORAGE_BIT;
+-    if (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))
+-        flags |= GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+     GL_EXTCALL(glBufferStorage(binding, size, NULL, flags));
+ 
+     checkGLcall("buffer object creation");
+@@ -3088,6 +3175,14 @@
+         adapter_adjust_mapped_memory(context_gl->c.device->adapter, -bo->size);
+     }
+ 
++    if (context_gl->c.d3d_info->fences && gl_info->supported[ARB_BUFFER_STORAGE]
++            && wined3d_bo_pool_put(device_gl, bo))
++    {
++        TRACE("Keeping GL buffer %u for reuse.\n", bo->id);
++        bo->id = 0;
++        return;
++    }
++
+     TRACE("Destroying GL buffer %u.\n", bo->id);
+ 
+     GL_EXTCALL(glDeleteBuffers(1, &bo->id));
+diff --git a/dlls/wined3d/wined3d_gl.h b/dlls/wined3d/wined3d_gl.h
+--- a/dlls/wined3d/wined3d_gl.h
++++ b/dlls/wined3d/wined3d_gl.h
+@@ -882,6 +882,16 @@
+     SIZE_T retired_blocks_size;
+     SIZE_T retired_block_count;
+ 
++    struct wined3d_bo_pool_entry
++    {
++        GLuint id;
++        GLbitfield flags;
++        size_t size;
++        uint64_t fence_id;
++    } bo_pool[256];
++    unsigned int bo_pool_count;
++    size_t bo_pool_bytes;
++
+     HWND backup_wnd;
+     HDC backup_dc;
+ };
