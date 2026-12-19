@@ -1,0 +1,27 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -470,16 +470,21 @@
+     UNICODE_STRING name;
+     OBJECT_ATTRIBUTES attr;
+     FILE_BASIC_INFORMATION basic;
+-    LARGE_INTEGER delay;
++    LARGE_INTEGER delay, seen;
+ 
+     RtlInitUnicodeString( &name, trigger );
+     InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+     delay.QuadPart = -10000000;  /* 1 second */
++    seen.QuadPart = 0;
++    /* A trigger file that is already there when the process starts is stale. */
++    if (!NtQueryAttributesFile( &attr, &basic )) seen = basic.LastWriteTime;
+     for (;;)
+     {
+         NtDelayExecution( FALSE, &delay );
+         if (NtQueryAttributesFile( &attr, &basic )) continue;
+-        NtDeleteFile( &attr );
++        /* Every process dumps once per modification of the file, none deletes it. */
++        if (basic.LastWriteTime.QuadPart == seen.QuadPart) continue;
++        seen = basic.LastWriteTime;
+         dump_all_thread_stacks();
+     }
+     return 0;
