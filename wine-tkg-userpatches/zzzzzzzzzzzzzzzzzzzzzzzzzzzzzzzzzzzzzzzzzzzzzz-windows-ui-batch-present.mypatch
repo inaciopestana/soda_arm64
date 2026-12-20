@@ -298,35 +298,91 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  static void desktop_window_target_repaint( struct desktop_window_target *target )
  {
      HRESULT hr;
-@@ -13791,17 +13935,27 @@
+@@ -13787,21 +13931,84 @@
+     return S_OK;
+ }
+ 
++struct commit_task
++{
++    struct desktop_window_target *target;
++    HRESULT hr;
++};
++
++static HRESULT commit_render_target( struct desktop_window_target *target )
++{
++    BOOL pending;
++    HRESULT hr = desktop_window_target_render_begin( target, &pending );
++
++    if (pending)
++    {
++        HRESULT end = desktop_window_target_render_end( target );
++        if (SUCCEEDED(hr)) hr = end;
++    }
++    return hr;
++}
++
++static void CALLBACK commit_render_work( PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work )
++{
++    struct commit_task *task = context;
++    task->hr = commit_render_target( task->target );
++}
++
++/* WINE_UI_SERIAL=1 renders the layers one after the other on the calling thread. */
++static BOOL commit_parallel_enabled( void )
++{
++    static LONG state;
++
++    if (!state)
++        InterlockedCompareExchange( &state, GetEnvironmentVariableA( "WINE_UI_SERIAL", NULL, 0 ) ? 2 : 1, 0 );
++    return state == 1;
++}
++
+ static HRESULT WINAPI compositor_controller_Commit( ICompositorController *iface )
  {
      struct compositor *compositor = impl_from_ICompositor(
              impl_from_ICompositorController( iface )->compositor );
--    struct desktop_window_target *target;
+     struct desktop_window_target *target;
 -    BOOL rendered = FALSE;
 -    HRESULT hr;
-+    struct desktop_window_target *target, *queued[64];
-+    unsigned int i, queued_count = 0;
-+    BOOL rendered = FALSE, pending;
++    struct commit_task tasks[64];
++    PTP_WORK works[64] = {0};
++    unsigned int i, count = 0;
++    BOOL rendered = FALSE, parallel = commit_parallel_enabled();
 +    HRESULT hr, result = S_OK;
  
      FIXME( "iface %p.\n", iface );
++    /* Every layer has its own D3D and D2D device, so the layers are independent: render them on
++     * thread pool threads and wait for all of them. The last layer runs on this thread. */
      LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_window_target, entry )
      {
 -        hr = desktop_window_target_render( target );
-+        hr = desktop_window_target_render_begin( target, &pending );
++        if (count >= ARRAY_SIZE(tasks) || !parallel)
++        {
++            hr = commit_render_target( target );
++            if (hr == S_OK) rendered = TRUE;
++            else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
++            continue;
++        }
++        tasks[count].target = target;
++        tasks[count].hr = S_FALSE;
++        if ((works[count] = CreateThreadpoolWork( commit_render_work, &tasks[count], NULL )))
++            SubmitThreadpoolWork( works[count] );
++        else
++            tasks[count].hr = commit_render_target( target );
++        ++count;
++    }
++    for (i = 0; i < count; ++i)
++    {
++        if (works[i])
++        {
++            WaitForThreadpoolWorkCallbacks( works[i], FALSE );
++            CloseThreadpoolWork( works[i] );
++        }
++        hr = tasks[i].hr;
          if (hr == S_OK) rendered = TRUE;
 -        else if (hr != S_FALSE) return hr;
 +        else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
-+        if (pending)
-+        {
-+            if (queued_count < ARRAY_SIZE(queued)) queued[queued_count++] = target;
-+            else if (FAILED(hr = desktop_window_target_render_end( target )) && SUCCEEDED(result)) result = hr;
-+        }
-+        if (FAILED(result)) break;
      }
-+    for (i = 0; i < queued_count; ++i)
-+        if (FAILED(hr = desktop_window_target_render_end( queued[i] )) && SUCCEEDED(result)) result = hr;
 +    if (FAILED(result)) return result;
      if (rendered) return S_OK;
      if (compositor->dcomp_device) return IDCompositionDevice_Commit( compositor->dcomp_device );
