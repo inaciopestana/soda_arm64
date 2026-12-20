@@ -18,7 +18,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  static void desktop_window_target_repaint( struct desktop_window_target *target );
  
  static inline struct desktop_window_target *impl_from_IDesktopWindowTarget( IDesktopWindowTarget *iface )
-@@ -12504,20 +12505,69 @@
+@@ -12504,20 +12505,109 @@
      return NULL;
  }
  
@@ -36,6 +36,8 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +    LONGLONG acc[UI_PERF_COUNT];
 +    LONG frames, enabled;
 +    LONGLONG last;
++    LONGLONG max_total, big_total, small_total;
++    LONG max_width, max_height, big_count, small_count;
 +} ui_perf;
 +
 +static LONGLONG ui_perf_now( void )
@@ -57,6 +59,30 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +    InterlockedExchangeAdd64( &ui_perf.acc[stage], ui_perf_now() - start );
 +}
 +
++/* Layers differ a lot in size: remember the slowest one and the average of the large ones. */
++static void ui_perf_layer( UINT width, UINT height, LONGLONG start )
++{
++    LONGLONG dt = ui_perf_now() - start, old;
++
++    if (width * height >= 500000)
++    {
++        InterlockedExchangeAdd64( &ui_perf.big_total, dt );
++        InterlockedIncrement( &ui_perf.big_count );
++    }
++    else
++    {
++        InterlockedExchangeAdd64( &ui_perf.small_total, dt );
++        InterlockedIncrement( &ui_perf.small_count );
++    }
++    while ((old = ui_perf.max_total) < dt)
++    {
++        if (InterlockedCompareExchange64( &ui_perf.max_total, dt, old ) != old) continue;
++        ui_perf.max_width = width;
++        ui_perf.max_height = height;
++        break;
++    }
++}
++
 +static void ui_perf_report( void )
 +{
 +    LONGLONG now = GetTickCount64(), old = ui_perf.last, value;
@@ -76,6 +102,20 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +        ms[i] = value * 1000.0 / freq.QuadPart;
 +    }
 +    if (!frames) return;
++    {
++        LONGLONG max_total = ui_perf.max_total, big_total = ui_perf.big_total, small_total = ui_perf.small_total;
++        LONG big_count = ui_perf.big_count, small_count = ui_perf.small_count;
++
++        InterlockedExchangeAdd64( &ui_perf.max_total, -max_total );
++        InterlockedExchangeAdd64( &ui_perf.big_total, -big_total );
++        InterlockedExchangeAdd64( &ui_perf.small_total, -small_total );
++        InterlockedExchangeAdd( &ui_perf.big_count, -big_count );
++        InterlockedExchangeAdd( &ui_perf.small_count, -small_count );
++        wine_dbg_printf( "ui-layers: slowest %ldx%ld %.1f ms | large layers (>=500k px): %ld avg %.1f ms | small layers: %ld avg %.1f ms\n",
++                ui_perf.max_width, ui_perf.max_height, max_total * 1000.0 / freq.QuadPart,
++                big_count, big_count ? big_total * 1000.0 / freq.QuadPart / big_count : 0.0,
++                small_count, small_count ? small_total * 1000.0 / freq.QuadPart / small_count : 0.0 );
++    }
 +    wine_dbg_printf( "ui-perf: %ld renders in 2 s | ms per render: position %.1f draw %.1f snapshot %.1f readback %.1f dib %.1f map+copy %.1f ulw %.1f total %.1f\n",
 +            frames, ms[0] / frames, ms[1] / frames, ms[2] / frames, ms[3] / frames, ms[4] / frames,
 +            ms[5] / frames, ms[6] / frames, ms[7] / frames );
@@ -100,7 +140,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
      HRESULT hr;
  
      if (!target->readback_bitmap)
-@@ -12530,8 +12580,31 @@
+@@ -12530,8 +12620,31 @@
                  (D2D1_SIZE_U){target->width, target->height}, NULL, 0,
                  &properties, &target->readback_bitmap ))) return hr;
      }
@@ -132,7 +172,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
      hr = E_OUTOFMEMORY;
      if (!(dc = CreateCompatibleDC( NULL ))) goto done;
      info.bmiHeader.biSize = sizeof(info.bmiHeader);
-@@ -12547,16 +12620,21 @@
+@@ -12547,16 +12660,21 @@
          hr = E_FAIL;
          goto done;
      }
@@ -154,7 +194,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  
  done:
      if (previous) SelectObject( dc, previous );
-@@ -12565,7 +12643,18 @@
+@@ -12565,7 +12683,18 @@
      return hr;
  }
  
@@ -174,7 +214,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  {
      struct composition_drawing_surface *source;
      D2D1_BITMAP_PROPERTIES1 properties = {0};
-@@ -12576,6 +12665,7 @@
+@@ -12576,6 +12705,7 @@
      RECT client;
      UINT width, height;
      const char *stage = "initialization";
@@ -182,7 +222,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
      HRESULT hr, draw;
  
      if (!IsWindow( target->hwnd ) || !IsWindow( target->render_hwnd ) ||
-@@ -12592,12 +12682,14 @@
+@@ -12592,12 +12722,14 @@
      width = max( 1, client.right - client.left );
      height = max( 1, client.bottom - client.top );
      stage = "position composition layer";
@@ -197,7 +237,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
      if (source && target->render_device && target->render_device != source->device)
          desktop_window_target_reset_renderer( target );
      if (target->render_bitmap && (target->width != width || target->height != height))
-@@ -12647,12 +12739,14 @@
+@@ -12647,12 +12779,14 @@
      }
      ID2D1DeviceContext_SetTarget( target->render_context, (ID2D1Image *)target->render_bitmap );
      ID2D1DeviceContext_SetTransform( target->render_context, &identity );
@@ -212,7 +252,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
      if (SUCCEEDED(hr)) hr = draw;
      if (FAILED(hr)) goto done;
      stage = "retain committed frame";
-@@ -12663,10 +12757,29 @@
+@@ -12663,10 +12797,30 @@
                  NULL, 0, &properties, &target->render_snapshot );
          if (FAILED(hr)) goto done;
      }
@@ -236,6 +276,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +        if (SUCCEEDED(hr) && ui_perf_enabled())
 +        {
 +            ui_perf_add( UI_PERF_TOTAL, t_total );
++            ui_perf_layer( width, height, t_total );
 +            InterlockedIncrement( &ui_perf.frames );
 +            ui_perf_report();
 +        }
@@ -243,7 +284,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  
  done:
      if (source) ICompositionDrawingSurface_Release( &source->ICompositionDrawingSurface_iface );
-@@ -12680,21 +12793,52 @@
+@@ -12680,21 +12834,53 @@
      return hr;
  }
  
@@ -287,6 +328,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +    else if (ui_perf_enabled())
 +    {
 +        ui_perf_add( UI_PERF_TOTAL, target->perf_start );
++        ui_perf_layer( target->width, target->height, target->perf_start );
 +        InterlockedIncrement( &ui_perf.frames );
 +        ui_perf_report();
 +    }
@@ -298,7 +340,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  static void desktop_window_target_repaint( struct desktop_window_target *target )
  {
      HRESULT hr;
-@@ -13787,24 +13931,150 @@
+@@ -13787,24 +13973,150 @@
      return S_OK;
  }
  
