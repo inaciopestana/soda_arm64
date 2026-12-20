@@ -298,7 +298,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  static void desktop_window_target_repaint( struct desktop_window_target *target )
  {
      HRESULT hr;
-@@ -13787,21 +13931,84 @@
+@@ -13787,24 +13931,115 @@
      return S_OK;
  }
  
@@ -337,8 +337,34 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +    return state == 1;
 +}
 +
++/* WINE_UI_PERF: how long a commit takes and how long the caller leaves between two commits. */
++static void ui_perf_commit_report( LONGLONG start, LONGLONG end )
++{
++    static LONGLONG last_end, inside, between, count, report_tick;
++    LONGLONG now = GetTickCount64(), old, n, in, bt;
++    LARGE_INTEGER freq;
++
++    if (!ui_perf_enabled()) return;
++    if (last_end) InterlockedExchangeAdd64( &between, start - last_end );
++    InterlockedExchangeAdd64( &inside, end - start );
++    InterlockedIncrement64( &count );
++    last_end = end;
++    old = report_tick;
++    if (!old) { InterlockedCompareExchange64( &report_tick, now, 0 ); return; }
++    if (now - old < 2000 || InterlockedCompareExchange64( &report_tick, now, old ) != old) return;
++    QueryPerformanceFrequency( &freq );
++    n = count; InterlockedExchangeAdd64( &count, -n );
++    in = inside; InterlockedExchangeAdd64( &inside, -in );
++    bt = between; InterlockedExchangeAdd64( &between, -bt );
++    if (n) wine_dbg_printf( "ui-commit: %I64d commits in 2 s | ms inside commit %.1f | ms between commits %.1f | thread %04lx\n",
++            n, in * 1000.0 / freq.QuadPart / n, bt * 1000.0 / freq.QuadPart / n, GetCurrentThreadId() );
++}
++
  static HRESULT WINAPI compositor_controller_Commit( ICompositorController *iface )
  {
++    LONGLONG commit_start = ui_perf_now();
++    HRESULT commit_hr;
++
      struct compositor *compositor = impl_from_ICompositor(
              impl_from_ICompositorController( iface )->compositor );
      struct desktop_window_target *target;
@@ -352,7 +378,7 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  
      FIXME( "iface %p.\n", iface );
 +    /* Every layer has its own D3D and D2D device, so the layers are independent: render them on
-+     * thread pool threads and wait for all of them. The last layer runs on this thread. */
++     * thread pool threads and wait for all of them. */
      LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_window_target, entry )
      {
 -        hr = desktop_window_target_render( target );
@@ -383,7 +409,15 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 -        else if (hr != S_FALSE) return hr;
 +        else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
      }
-+    if (FAILED(result)) return result;
-     if (rendered) return S_OK;
-     if (compositor->dcomp_device) return IDCompositionDevice_Commit( compositor->dcomp_device );
-     return S_OK;
+-    if (rendered) return S_OK;
+-    if (compositor->dcomp_device) return IDCompositionDevice_Commit( compositor->dcomp_device );
+-    return S_OK;
++    if (FAILED(result)) commit_hr = result;
++    else if (rendered) commit_hr = S_OK;
++    else if (compositor->dcomp_device) commit_hr = IDCompositionDevice_Commit( compositor->dcomp_device );
++    else commit_hr = S_OK;
++    ui_perf_commit_report( commit_start, ui_perf_now() );
++    return commit_hr;
+ }
+ 
+ struct completed_action
