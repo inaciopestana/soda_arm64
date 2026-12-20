@@ -298,13 +298,15 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
  static void desktop_window_target_repaint( struct desktop_window_target *target )
  {
      HRESULT hr;
-@@ -13787,24 +13931,115 @@
+@@ -13787,24 +13931,150 @@
      return S_OK;
  }
  
 +struct commit_task
 +{
 +    struct desktop_window_target *target;
++    HANDLE done_event;
++    LONG *pending;
 +    HRESULT hr;
 +};
 +
@@ -324,7 +326,11 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +static void CALLBACK commit_render_work( PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work )
 +{
 +    struct commit_task *task = context;
++    HANDLE event = task->done_event;
++    LONG *pending = task->pending;
++
 +    task->hr = commit_render_target( task->target );
++    if (!InterlockedDecrement( pending )) SetEvent( event );
 +}
 +
 +/* WINE_UI_SERIAL=1 renders the layers one after the other on the calling thread. */
@@ -362,9 +368,6 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +
  static HRESULT WINAPI compositor_controller_Commit( ICompositorController *iface )
  {
-+    LONGLONG commit_start = ui_perf_now();
-+    HRESULT commit_hr;
-+
      struct compositor *compositor = impl_from_ICompositor(
              impl_from_ICompositorController( iface )->compositor );
      struct desktop_window_target *target;
@@ -375,10 +378,15 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +    unsigned int i, count = 0;
 +    BOOL rendered = FALSE, parallel = commit_parallel_enabled();
 +    HRESULT hr, result = S_OK;
++    HANDLE done_event = NULL;
++    LONG pending = 1;
++    LONGLONG commit_start = ui_perf_now();
  
      FIXME( "iface %p.\n", iface );
++    if (parallel && !(done_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) parallel = FALSE;
 +    /* Every layer has its own D3D and D2D device, so the layers are independent: render them on
-+     * thread pool threads and wait for all of them. */
++     * thread pool threads. The layer windows belong to this thread, so while waiting it must keep
++     * answering sent messages, or a pool thread that sends one to a layer window would never return. */
      LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_window_target, entry )
      {
 -        hr = desktop_window_target_render( target );
@@ -390,12 +398,39 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 +            continue;
 +        }
 +        tasks[count].target = target;
++        tasks[count].done_event = done_event;
++        tasks[count].pending = &pending;
 +        tasks[count].hr = S_FALSE;
++        InterlockedIncrement( &pending );
 +        if ((works[count] = CreateThreadpoolWork( commit_render_work, &tasks[count], NULL )))
++        {
 +            SubmitThreadpoolWork( works[count] );
++        }
 +        else
++        {
++            InterlockedDecrement( &pending );
 +            tasks[count].hr = commit_render_target( target );
++        }
 +        ++count;
++    }
++    if (done_event)
++    {
++        if (InterlockedDecrement( &pending )) /* the creating reference is dropped; wait for the workers */
++        {
++            for (;;)
++            {
++                DWORD ret = MsgWaitForMultipleObjectsEx( 1, &done_event, 10000, QS_SENDMESSAGE, 0 );
++                if (ret == WAIT_OBJECT_0) break;
++                if (ret == WAIT_OBJECT_0 + 1)
++                {
++                    MSG msg;
++                    PeekMessageW( &msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
++                }
++                else if (ret == WAIT_TIMEOUT) ERR( "layers still rendering after 10 seconds, %ld pending.\n", pending );
++                else break;
++            }
++        }
++        CloseHandle( done_event );
 +    }
 +    for (i = 0; i < count; ++i)
 +    {
@@ -412,12 +447,12 @@ diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
 -    if (rendered) return S_OK;
 -    if (compositor->dcomp_device) return IDCompositionDevice_Commit( compositor->dcomp_device );
 -    return S_OK;
-+    if (FAILED(result)) commit_hr = result;
-+    else if (rendered) commit_hr = S_OK;
-+    else if (compositor->dcomp_device) commit_hr = IDCompositionDevice_Commit( compositor->dcomp_device );
-+    else commit_hr = S_OK;
++    if (FAILED(result)) hr = result;
++    else if (rendered) hr = S_OK;
++    else if (compositor->dcomp_device) hr = IDCompositionDevice_Commit( compositor->dcomp_device );
++    else hr = S_OK;
 +    ui_perf_commit_report( commit_start, ui_perf_now() );
-+    return commit_hr;
++    return hr;
  }
  
  struct completed_action
