@@ -1,0 +1,76 @@
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1165,6 +1165,64 @@
+ 
+ 
+ /**********************************************************************
++ *           print_crash_code_addr
++ *
++ * Debug helper: print an address with its module name and rva.
++ */
++static void print_crash_code_addr( const char *tag, ULONG_PTR addr )
++{
++    LDR_DATA_TABLE_ENTRY *mod;
++
++    if (!LdrFindEntryForAddress( (void *)addr, &mod ))
++        ERR( "ecdbg crash: %s %p %s+%p\n", tag, (void *)addr, debugstr_w(mod->BaseDllName.Buffer),
++             (void *)(addr - (ULONG_PTR)mod->DllBase) );
++    else
++        ERR( "ecdbg crash: %s %p (no module)\n", tag, (void *)addr );
++}
++
++
++/**********************************************************************
++ *           dump_crash_context
++ *
++ * Debug helper for exceptions that cannot be unwound: registers, caller chain and stack scan.
++ */
++static void dump_crash_context( const EXCEPTION_RECORD *rec, const ARM64EC_NT_CONTEXT *c )
++{
++    ULONG_PTR lo = (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit, hi = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
++    ULONG_PTR fp = c->Fp, *p;
++    LDR_DATA_TABLE_ENTRY *mod;
++    unsigned int i;
++
++    ERR( "ecdbg crash: code %08lx pc=%I64x lr=%I64x sp=%I64x fp=%I64x info=%Ix %Ix\n", rec->ExceptionCode,
++         c->Pc, c->Lr, c->Sp, c->Fp, rec->NumberParameters > 0 ? rec->ExceptionInformation[0] : 0,
++         rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0 );
++    ERR( "ecdbg crash: x0=%I64x x1=%I64x x2=%I64x x3=%I64x x4=%I64x x5=%I64x x8=%I64x\n",
++         c->X0, c->X1, c->X2, c->X3, c->X4, c->X5, c->X8 );
++    ERR( "ecdbg crash: x19=%I64x x20=%I64x x21=%I64x x22=%I64x x25=%I64x x26=%I64x x27=%I64x\n",
++         c->X19, c->X20, c->X21, c->X22, c->X25, c->X26, c->X27 );
++    print_crash_code_addr( "pc", c->Pc );
++    print_crash_code_addr( "lr", c->Lr );
++    for (i = 0; i < 24; i++)
++    {
++        ULONG_PTR next, ret;
++
++        if ((fp & 7) || fp < lo || fp + 16 > hi) break;
++        next = ((ULONG_PTR *)fp)[0];
++        ret  = ((ULONG_PTR *)fp)[1];
++        print_crash_code_addr( "frame", ret );
++        if (next <= fp) break;
++        fp = next;
++    }
++    for (p = (ULONG_PTR *)(c->Sp & ~7), i = 0; (ULONG_PTR)(p + 1) <= hi && (ULONG_PTR)p >= lo && i < 128; p++, i++)
++    {
++        if (*p < 0x10000 || LdrFindEntryForAddress( (void *)*p, &mod )) continue;
++        ERR( "ecdbg crash: stack+%03x %p %s+%p\n", i * 8, (void *)*p, debugstr_w(mod->BaseDllName.Buffer),
++             (void *)(*p - (ULONG_PTR)mod->DllBase) );
++    }
++}
++
++
++/**********************************************************************
+  *           call_seh_handlers
+  *
+  * Call the SEH handlers.
+@@ -1198,6 +1256,7 @@
+         if (!context.Pc)
+         {
+             ERR( "unwound to a null pc, giving up (code %08lx)\n", rec->ExceptionCode );
++            dump_crash_context( rec, (const ARM64EC_NT_CONTEXT *)orig_context );
+             break;
+         }
+ 
