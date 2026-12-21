@@ -1,0 +1,26 @@
+winex11: do not restack the owner's layers for unmanaged windows (Office popups closed as soon as they opened).
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -4060,6 +4060,20 @@
+ static void restack_owner_layers( HWND hwnd )
+ {
+     HWND owner = hwnd;
++    struct x11drv_win_data *data;
++    BOOL managed;
++    static int disabled = -1;
++
++    if (disabled < 0) disabled = getenv( "WINE_LAYER_NO_OWNER_RESTACK" ) != NULL;
++    if (disabled) return;
++
++    /* Only windows stacked by the window manager (dialogs) end up next to their owner's frame.
++     * Unmanaged windows, such as Office popups, are not stacked by it: moving the owner's
++     * layers for them closed the popup the moment it opened. */
++    if (!(data = get_win_data( hwnd ))) return;
++    managed = data->managed;
++    release_win_data( data );
++    if (!managed) return;
+ 
+     while ((owner = NtUserGetWindowRelative( owner, GW_OWNER )))
+         restack_layered_tree( owner, TRUE );
