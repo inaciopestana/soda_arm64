@@ -1,0 +1,39 @@
+--- a/dlls/netprofm/list.c
++++ b/dlls/netprofm/list.c
+@@ -1779,6 +1779,27 @@
+     return NULL;
+ }
+ 
++/* Android keeps the default route in a per-network routing table, so the main table has no gateway
++ * and no adapter ever counted as connected to the internet: Office then believed it was offline.
++ * An adapter that is up and has a usable IPv4 address is treated as connected too. */
++static BOOL adapter_has_internet_address( const IP_ADAPTER_ADDRESSES *aa )
++{
++    const IP_ADAPTER_UNICAST_ADDRESS *ua;
++
++    if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK || aa->OperStatus != IfOperStatusUp) return FALSE;
++    for (ua = aa->FirstUnicastAddress; ua; ua = ua->Next)
++    {
++        const SOCKADDR_IN *sin = (const SOCKADDR_IN *)ua->Address.lpSockaddr;
++        const BYTE *b;
++
++        if (!sin || sin->sin_family != AF_INET) continue;
++        b = (const BYTE *)&sin->sin_addr;
++        if (b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254)) continue;
++        return TRUE;
++    }
++    return FALSE;
++}
++
+ static void init_networks( struct list_manager *mgr )
+ {
+     IP_ADAPTER_ADDRESSES *buf, *aa;
+@@ -1812,7 +1833,7 @@
+             network->connected = VARIANT_TRUE;
+             connection->connected = VARIANT_TRUE;
+         }
+-        if (aa->FirstGatewayAddress)
++        if (aa->FirstGatewayAddress || adapter_has_internet_address( aa ))
+         {
+             network->connected_to_internet = VARIANT_TRUE;
+             connection->connected_to_internet = VARIANT_TRUE;
