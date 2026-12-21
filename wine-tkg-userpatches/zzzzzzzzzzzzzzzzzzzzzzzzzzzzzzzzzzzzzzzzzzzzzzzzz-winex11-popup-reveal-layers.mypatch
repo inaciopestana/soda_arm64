@@ -1,0 +1,78 @@
+winex11: reveal Office popups when their first layer is shown; do not restack layers while a popup is open.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3826,6 +3826,35 @@
+     return TRUE;
+ }
+ 
++/* An Office popup is kept at the bottom of the X stack until its own surface has content. Popups
++ * drawn through windows.ui only have layered children: their content never reaches the popup's
++ * own surface, so the popup stayed at the bottom (hidden by other windows, and without the input
++ * events of the part outside its owner). Reveal it when the first layer is shown instead. */
++static void reveal_staged_popup_for_layer( HWND layer )
++{
++    HWND top = NtUserGetAncestor( layer, GA_ROOT ), child;
++    struct x11drv_win_data *data;
++    Window window = None, layer_window;
++
++    if (!top || top == layer || !(data = get_win_data( top ))) return;
++    if (data->reveal_on_surface_flush && data->whole_window)
++    {
++        data->reveal_on_surface_flush = FALSE;
++        window = data->whole_window;
++    }
++    release_win_data( data );
++    if (!window) return;
++
++    XRaiseWindow( gdi_display, window );
++    for (child = NtUserGetWindowRelative( top, GW_CHILD ); child;
++         child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
++    {
++        if (!is_layered_child_visible( child ) || !(NtUserGetWindowLongW( child, GWL_EXSTYLE ) & WS_EX_LAYERED)) continue;
++        if ((layer_window = X11DRV_get_whole_window( child ))) XRaiseWindow( gdi_display, layer_window );
++    }
++    XFlush( gdi_display );
++}
++
+ static void sync_layered_child( HWND hwnd, BOOL repaint )
+ {
+     struct x11drv_win_data *data = get_win_data( hwnd );
+@@ -3845,6 +3874,8 @@
+     }
+     release_win_data( data );
+ 
++    if (expose && remap) reveal_staged_popup_for_layer( hwnd );
++
+     if (expose && (repaint || remap))
+     {
+         send_message( hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
+@@ -4021,6 +4052,19 @@
+     return FALSE;
+ }
+ 
++/* Restacking the layers while an Office popup is open closed the popup as soon as it opened (and
++ * could deadlock the loader lock). Popups are short lived and unmanaged: the window manager does
++ * not reorder frames meanwhile, so the layers can wait. */
++static BOOL office_popup_visible(void)
++{
++    HWND hwnd;
++
++    for (hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD ); hwnd;
++         hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
++        if ((NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE) && is_office_popup( hwnd )) return TRUE;
++    return FALSE;
++}
++
+ static void restack_layered_tree( HWND parent, BOOL force )
+ {
+     Display *display = x11drv_thread_data()->display;
+@@ -4038,6 +4082,7 @@
+     /* Throttle per top-level window: a table keyed by the immediate parent (16 slots) was thrashed
+      * by the dozens of layer windows that Office moves. */
+     if (!force && layered_restack_throttled( parent )) return;
++    if (!getenv( "WINE_LAYER_RESTACK_POPUPS" ) && office_popup_visible()) return;
+     if (!is_layered_child_visible( parent )) return;
+     if (!(anchor = get_layered_stack_window( display, parent ))) return;
+     if (layered_stack_in_order( display, parent, anchor )) return;
