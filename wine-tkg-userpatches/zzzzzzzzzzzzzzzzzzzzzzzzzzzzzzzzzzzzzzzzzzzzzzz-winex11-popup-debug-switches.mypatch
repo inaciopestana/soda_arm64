@@ -1,0 +1,33 @@
+winex11: environment switches to isolate Office popup problems (WINE_LAYER_NO_RESTACK, WINE_NO_POPUP_REVEAL, WINE_POPUP_MANAGED).
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -479,7 +479,7 @@
+     DWORD style, ex_style;
+ 
+     if (!managed_mode) return FALSE;
+-    if (is_office_popup( hwnd )) return FALSE;
++    if (!getenv( "WINE_POPUP_MANAGED" ) && is_office_popup( hwnd )) return FALSE;
+ 
+     /* child windows are not managed */
+     style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+@@ -4026,6 +4026,10 @@
+     Display *display = x11drv_thread_data()->display;
+     Window anchor;
+     HWND top;
++    static int disabled = -1;
++
++    if (disabled < 0) disabled = getenv( "WINE_LAYER_NO_RESTACK" ) != NULL;
++    if (disabled) return;
+ 
+     /* All layers of a top-level window share one stack order: always work from the top-level,
+      * or layers hosted by different intermediate windows would keep undoing each other. */
+@@ -4195,6 +4199,7 @@
+     if (data->layered && (new_style & WS_CHILD)) sync_layered_child_shape( data );
+     desired_state = get_desired_wm_state( new_style, new_rects );
+     if (data->pending_state.wm_state == WithdrawnState && surface && desired_state == NormalState &&
++        !getenv( "WINE_NO_POPUP_REVEAL" ) &&
+         is_office_popup( hwnd ) && (new_style & WS_POPUP) && (ex_style & WS_EX_TOOLWINDOW) &&
+         !(ex_style & WS_EX_LAYERED) &&
+         new_rects->window.right - new_rects->window.left < 800 &&
