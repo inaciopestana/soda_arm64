@@ -1,0 +1,249 @@
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -252,6 +252,12 @@
+     BOOL layer_linked;
+     BOOL rendering;
+     BOOL present_pending;
++    BOOL defer_window_calls;
++    BOOL position_pending;
++    BOOL apply_pending;
++    HDC ulw_dc;
++    HBITMAP ulw_bitmap;
++    HGDIOBJ ulw_previous;
+     LONGLONG perf_start;
+     LONG ref;
+ };
+@@ -12627,14 +12633,44 @@
+     return S_OK;
+ }
+ 
+-/* Read the frame queued by desktop_window_target_present_start() and put it on the layer window. */
+-static HRESULT desktop_window_target_present_finish( struct desktop_window_target *target )
++static void desktop_window_target_release_ulw( struct desktop_window_target *target )
++{
++    if (target->ulw_dc && target->ulw_previous) SelectObject( target->ulw_dc, target->ulw_previous );
++    if (target->ulw_bitmap) DeleteObject( target->ulw_bitmap );
++    if (target->ulw_dc) DeleteDC( target->ulw_dc );
++    target->ulw_dc = NULL;
++    target->ulw_bitmap = NULL;
++    target->ulw_previous = NULL;
++}
++
++/* Put the frame prepared by desktop_window_target_present_prepare() on the layer window. This is the
++ * only call that touches the layer window, so a commit that renders on thread pool threads runs it on
++ * the thread that owns the window: calling the window driver from several threads at once, for windows
++ * that belong to another thread, deadlocked with the loader lock when that thread was leaving. */
++static HRESULT desktop_window_target_present_apply( struct desktop_window_target *target )
+ {
+-    D2D1_MAPPED_RECT mapped;
+-    BITMAPINFO info = {{0}};
+     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+     SIZE size = {(LONG)target->width, (LONG)target->height};
+     POINT source = {0, 0};
++    LONGLONG t0 = ui_perf_now();
++    HRESULT hr = S_OK;
++
++    if (!UpdateLayeredWindow( target->render_hwnd, NULL, NULL, &size,
++            target->ulw_dc, &source, 0, &blend, ULW_ALPHA ))
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        if (SUCCEEDED(hr)) hr = E_FAIL;
++    }
++    ui_perf_add( UI_PERF_ULW, t0 );
++    desktop_window_target_release_ulw( target );
++    return hr;
++}
++
++/* Read the frame queued by desktop_window_target_present_start() into a DIB section. */
++static HRESULT desktop_window_target_present_prepare( struct desktop_window_target *target )
++{
++    D2D1_MAPPED_RECT mapped;
++    BITMAPINFO info = {{0}};
+     HGDIOBJ previous = NULL;
+     HBITMAP bitmap = NULL;
+     HDC dc = NULL;
+@@ -12667,14 +12703,10 @@
+         memcpy( pixels + y * stride, mapped.bits + (SIZE_T)y * mapped.pitch, stride );
+     if (FAILED(hr = ID2D1Bitmap1_Unmap( target->readback_bitmap ))) goto done;
+     ui_perf_add( UI_PERF_MAP_COPY, t0 );
+-    t0 = ui_perf_now();
+-    if (!UpdateLayeredWindow( target->render_hwnd, NULL, NULL, &size,
+-            dc, &source, 0, &blend, ULW_ALPHA ))
+-    {
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
+-        if (SUCCEEDED(hr)) hr = E_FAIL;
+-    }
+-    ui_perf_add( UI_PERF_ULW, t0 );
++    target->ulw_dc = dc;
++    target->ulw_bitmap = bitmap;
++    target->ulw_previous = previous;
++    return S_OK;
+ 
+ done:
+     if (previous) SelectObject( dc, previous );
+@@ -12683,6 +12715,15 @@
+     return hr;
+ }
+ 
++/* Read the frame queued by desktop_window_target_present_start() and put it on the layer window. */
++static HRESULT desktop_window_target_present_finish( struct desktop_window_target *target )
++{
++    HRESULT hr;
++
++    if (FAILED(hr = desktop_window_target_present_prepare( target ))) return hr;
++    return desktop_window_target_present_apply( target );
++}
++
+ static HRESULT desktop_window_target_present( struct desktop_window_target *target )
+ {
+     HRESULT hr;
+@@ -12723,7 +12764,8 @@
+     height = max( 1, client.bottom - client.top );
+     stage = "position composition layer";
+     t0 = ui_perf_now();
+-    if (!SetWindowPos( target->render_hwnd, target->topmost ? HWND_TOP : HWND_BOTTOM,
++    if (target->defer_window_calls) target->position_pending = TRUE;
++    else if (!SetWindowPos( target->render_hwnd, target->topmost ? HWND_TOP : HWND_BOTTOM,
+             0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS ))
+     {
+         hr = HRESULT_FROM_WIN32( GetLastError() );
+@@ -12836,7 +12878,8 @@
+ 
+ /* First half of a commit for one layer. When *pending is set the layer is still held (render_cs and the
+  * rendering flag) and desktop_window_target_render_end() must be called for it. */
+-static HRESULT desktop_window_target_render_begin( struct desktop_window_target *target, BOOL *pending )
++static HRESULT desktop_window_target_render_begin( struct desktop_window_target *target, BOOL *pending,
++                                                   BOOL defer_window_calls )
+ {
+     HRESULT hr = S_FALSE;
+ 
+@@ -12846,6 +12889,9 @@
+     {
+         target->rendering = TRUE;
+         target->present_pending = FALSE;
++        target->defer_window_calls = defer_window_calls;
++        target->position_pending = FALSE;
++        target->apply_pending = FALSE;
+         hr = desktop_window_target_render_locked( target, TRUE );
+         if (target->present_pending)
+         {
+@@ -12881,6 +12927,64 @@
+     return hr;
+ }
+ 
++/* Pool thread half of the end of a commit: the layer stays marked as rendering, but render_cs is
++ * released here because it must be left by the thread that entered it. The layer window is updated
++ * later by desktop_window_target_render_apply(), on the thread that called Commit. */
++static HRESULT desktop_window_target_render_end_prepare( struct desktop_window_target *target )
++{
++    HRESULT hr = desktop_window_target_present_prepare( target );
++
++    target->present_pending = FALSE;
++    if (FAILED(hr))
++    {
++        ERR( "render failed at present, hr %#lx.\n", hr );
++        desktop_window_target_reset_renderer( target );
++        target->rendering = FALSE;
++    }
++    else target->apply_pending = TRUE;
++    LeaveCriticalSection( &target->render_cs );
++    return hr;
++}
++
++/* Calling thread half: position the layer window and put the prepared frame on it. */
++static HRESULT desktop_window_target_render_apply( struct desktop_window_target *target )
++{
++    HRESULT hr = S_OK;
++
++    if (target->position_pending)
++    {
++        LONGLONG t0 = ui_perf_now();
++
++        if (!SetWindowPos( target->render_hwnd, target->topmost ? HWND_TOP : HWND_BOTTOM,
++                0, 0, target->width, target->height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS ))
++        {
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++            if (SUCCEEDED(hr)) hr = E_FAIL;
++        }
++        ui_perf_add( UI_PERF_POSITION, t0 );
++    }
++    if (SUCCEEDED(hr)) hr = desktop_window_target_present_apply( target );
++    else desktop_window_target_release_ulw( target );
++    EnterCriticalSection( &target->render_cs );
++    target->position_pending = FALSE;
++    target->apply_pending = FALSE;
++    if (FAILED(hr))
++    {
++        ERR( "render failed at present, hr %#lx.\n", hr );
++        desktop_window_target_reset_renderer( target );
++    }
++    else if (ui_perf_enabled())
++    {
++        ui_perf_add( UI_PERF_TOTAL, target->perf_start );
++        ui_perf_layer( target->width, target->height, target->perf_start );
++        InterlockedIncrement( &ui_perf.frames );
++        ui_perf_report();
++    }
++    target->rendering = FALSE;
++    LeaveCriticalSection( &target->render_cs );
++    return hr;
++}
++
+ static void desktop_window_target_repaint( struct desktop_window_target *target )
+ {
+     HRESULT hr;
+@@ -13979,12 +14083,13 @@
+     HANDLE done_event;
+     LONG *pending;
+     HRESULT hr;
++    BOOL apply;
+ };
+ 
+ static HRESULT commit_render_target( struct desktop_window_target *target )
+ {
+     BOOL pending;
+-    HRESULT hr = desktop_window_target_render_begin( target, &pending );
++    HRESULT hr = desktop_window_target_render_begin( target, &pending, FALSE );
+ 
+     if (pending)
+     {
+@@ -14000,7 +14105,18 @@
+     HANDLE event = task->done_event;
+     LONG *pending = task->pending;
+ 
+-    task->hr = commit_render_target( task->target );
++    BOOL held;
++    HRESULT hr = desktop_window_target_render_begin( task->target, &held, TRUE );
++
++    /* Only the drawing and the readback happen here. The layer window is updated by the thread that
++     * called Commit, see desktop_window_target_render_apply(). */
++    if (held)
++    {
++        HRESULT end = desktop_window_target_render_end_prepare( task->target );
++        if (SUCCEEDED(hr)) hr = end;
++        task->apply = SUCCEEDED(end);
++    }
++    task->hr = hr;
+     if (!InterlockedDecrement( pending )) SetEvent( event );
+ }
+ 
+@@ -14069,6 +14185,7 @@
+         tasks[count].done_event = done_event;
+         tasks[count].pending = &pending;
+         tasks[count].hr = S_FALSE;
++        tasks[count].apply = FALSE;
+         InterlockedIncrement( &pending );
+         if ((works[count] = CreateThreadpoolWork( commit_render_work, &tasks[count], NULL )))
+         {
+@@ -14108,6 +14225,11 @@
+             CloseThreadpoolWork( works[i] );
+         }
+         hr = tasks[i].hr;
++        if (tasks[i].apply)
++        {
++            HRESULT applied = desktop_window_target_render_apply( tasks[i].target );
++            if (SUCCEEDED(hr)) hr = applied;
++        }
+         if (hr == S_OK) rendered = TRUE;
+         else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
+     }
