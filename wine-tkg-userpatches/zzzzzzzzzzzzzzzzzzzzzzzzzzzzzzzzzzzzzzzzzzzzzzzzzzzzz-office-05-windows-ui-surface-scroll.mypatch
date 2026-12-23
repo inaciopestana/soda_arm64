@@ -1,0 +1,204 @@
+windows.ui: Implement ICompositionDrawingSurfaceInterop::Scroll().
+
+It returned E_NOTIMPL, so content that an application moves instead of drawing again stayed where it was.
+Checked pixel by pixel against a model, for normal and virtual surfaces.
+
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+index 1c44070..df74790 100644
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -13000,23 +13000,23 @@ static void desktop_window_target_repaint( struct desktop_window_target *target
+     LeaveCriticalSection( &target->render_cs );
+ }
+ 
+-static HRESULT drawing_surface_update_tiles( struct composition_drawing_surface *surface )
++/* Copy the rectangle update, in surface coordinates, from bitmap to the tiles. The upper left corner of
++ * bitmap is at origin. */
++static HRESULT drawing_surface_write_tiles( struct composition_drawing_surface *surface, ID2D1Bitmap1 *bitmap,
++        const POINT *origin, const RECT *rect )
+ {
+     struct composition_surface_tile *tile, *found;
+     D2D1_BITMAP_PROPERTIES1 properties = {0};
+     D2D1_COLOR_F clear = {0.0f, 0.0f, 0.0f, 0.0f};
+-    D2D1_SIZE_U update_size, tile_size;
++    RECT update = *rect, bounds, overlap;
+     D2D1_POINT_2U destination;
+     D2D1_RECT_U source_rect;
+-    RECT update, bounds, overlap;
++    D2D1_SIZE_U tile_size;
+     LONG x, y;
+     HRESULT hr = S_OK;
+     HRGN region;
+     int type;
+ 
+-    update_size = ID2D1Bitmap1_GetPixelSize( surface->bitmap );
+-    update = (RECT){surface->bitmap_offset.x, surface->bitmap_offset.y,
+-            surface->bitmap_offset.x + update_size.width, surface->bitmap_offset.y + update_size.height};
+     properties.pixelFormat.format = (DXGI_FORMAT)surface->format;
+     properties.pixelFormat.alphaMode = (D2D1_ALPHA_MODE)surface->mode;
+     properties.dpiX = properties.dpiY = 96.0f;
+@@ -13066,10 +13066,9 @@ static HRESULT drawing_surface_update_tiles( struct composition_drawing_surface
+                 TRACE( "Allocated virtual tile {%ld,%ld}.\n", x, y );
+             }
+             destination = (D2D1_POINT_2U){overlap.left - x, overlap.top - y};
+-            source_rect = (D2D1_RECT_U){overlap.left - update.left, overlap.top - update.top,
+-                    overlap.right - update.left, overlap.bottom - update.top};
+-            hr = ID2D1Bitmap1_CopyFromBitmap( found->bitmap, &destination,
+-                    (ID2D1Bitmap *)surface->bitmap, &source_rect );
++            source_rect = (D2D1_RECT_U){overlap.left - origin->x, overlap.top - origin->y,
++                    overlap.right - origin->x, overlap.bottom - origin->y};
++            hr = ID2D1Bitmap1_CopyFromBitmap( found->bitmap, &destination, (ID2D1Bitmap *)bitmap, &source_rect );
+             if (FAILED(hr)) goto done;
+             if (!(region = CreateRectRgn( destination.x, destination.y,
+                     destination.x + overlap.right - overlap.left, destination.y + overlap.bottom - overlap.top )))
+@@ -13087,6 +13086,113 @@ done:
+     return hr;
+ }
+ 
++static HRESULT drawing_surface_update_tiles( struct composition_drawing_surface *surface )
++{
++    D2D1_SIZE_U size = ID2D1Bitmap1_GetPixelSize( surface->bitmap );
++    RECT update = {surface->bitmap_offset.x, surface->bitmap_offset.y,
++            surface->bitmap_offset.x + size.width, surface->bitmap_offset.y + size.height};
++
++    return drawing_surface_write_tiles( surface, surface->bitmap, &surface->bitmap_offset, &update );
++}
++
++/* Copy the valid pixels of the tiles inside source to bitmap, whose upper left corner is at the upper left
++ * corner of source. The region of the copied pixels is returned in copied, in bitmap coordinates. */
++static HRESULT drawing_surface_read_tiles( struct composition_drawing_surface *surface, ID2D1Bitmap1 *bitmap,
++        const RECT *source, HRGN copied )
++{
++    struct composition_surface_tile *tile;
++    D2D1_POINT_2U destination;
++    D2D1_RECT_U source_rect;
++    RECT bounds, overlap;
++    HRGN region, clip;
++    HRESULT hr;
++    int type;
++
++    if (!(clip = CreateRectRgn( 0, 0, source->right - source->left, source->bottom - source->top )))
++        return E_OUTOFMEMORY;
++    if (!(region = CreateRectRgn( 0, 0, 0, 0 )))
++    {
++        DeleteObject( clip );
++        return E_OUTOFMEMORY;
++    }
++    hr = S_OK;
++    LIST_FOR_EACH_ENTRY( tile, &surface->tiles, struct composition_surface_tile, entry )
++    {
++        bounds = (RECT){tile->origin.x, tile->origin.y, tile->origin.x + 256, tile->origin.y + 256};
++        if (!IntersectRect( &overlap, source, &bounds )) continue;
++        destination = (D2D1_POINT_2U){overlap.left - source->left, overlap.top - source->top};
++        source_rect = (D2D1_RECT_U){overlap.left - tile->origin.x, overlap.top - tile->origin.y,
++                overlap.right - tile->origin.x, overlap.bottom - tile->origin.y};
++        if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap( bitmap, &destination, (ID2D1Bitmap *)tile->bitmap,
++                &source_rect ))) break;
++        type = CombineRgn( region, tile->valid, NULL, RGN_COPY );
++        if (type != ERROR) type = OffsetRgn( region, tile->origin.x - source->left, tile->origin.y - source->top );
++        if (type != ERROR) type = CombineRgn( region, region, clip, RGN_AND );
++        if (type != ERROR) type = CombineRgn( copied, copied, region, RGN_OR );
++        if (type == ERROR) { hr = E_OUTOFMEMORY; break; }
++    }
++    DeleteObject( region );
++    DeleteObject( clip );
++    return hr;
++}
++
++/* Move the pixels of a surface: destination receives the pixels that are at destination - offset. */
++static HRESULT drawing_surface_scroll( struct composition_drawing_surface *surface, const RECT *destination,
++        INT offset_x, INT offset_y )
++{
++    POINT origin = {destination->left, destination->top};
++    D2D1_BITMAP_PROPERTIES1 properties = {0};
++    D2D1_POINT_2U point = {0, 0};
++    RECT source = *destination, rect;
++    ID2D1Bitmap1 *bitmap = NULL;
++    RGNDATA *data = NULL;
++    HRGN copied = NULL;
++    D2D1_RECT_U area;
++    D2D1_SIZE_U size;
++    RECT *rects;
++    DWORD bytes, i;
++    HRESULT hr;
++
++    OffsetRect( &source, -offset_x, -offset_y );
++    size = (D2D1_SIZE_U){source.right - source.left, source.bottom - source.top};
++    properties.pixelFormat.format = (DXGI_FORMAT)surface->format;
++    properties.pixelFormat.alphaMode = (D2D1_ALPHA_MODE)surface->mode;
++    properties.dpiX = properties.dpiY = 96.0f;
++    properties.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
++    /* The areas may overlap, so go through a temporary bitmap. */
++    if (FAILED(hr = ID2D1DeviceContext_CreateBitmap( surface->context, size, NULL, 0, &properties, &bitmap )))
++        return hr;
++    if (!surface->virtual)
++    {
++        area = (D2D1_RECT_U){source.left, source.top, source.right, source.bottom};
++        hr = ID2D1Bitmap1_CopyFromBitmap( bitmap, &point, (ID2D1Bitmap *)surface->bitmap, &area );
++        point = (D2D1_POINT_2U){destination->left, destination->top};
++        if (SUCCEEDED(hr)) hr = ID2D1Bitmap1_CopyFromBitmap( surface->bitmap, &point, (ID2D1Bitmap *)bitmap, NULL );
++        if (SUCCEEDED(hr)) hr = ID2D1Bitmap1_CopyFromBitmap( surface->committed_bitmap, &point,
++                (ID2D1Bitmap *)bitmap, NULL );
++        goto done;
++    }
++    hr = E_OUTOFMEMORY;
++    if (!(copied = CreateRectRgn( 0, 0, 0, 0 ))) goto done;
++    if (FAILED(hr = drawing_surface_read_tiles( surface, bitmap, &source, copied ))) goto done;
++    hr = E_OUTOFMEMORY;
++    if (!(bytes = GetRegionData( copied, 0, NULL )) || !(data = malloc( bytes ))) goto done;
++    if (!GetRegionData( copied, bytes, data )) goto done;
++    hr = S_OK;
++    rects = (RECT *)data->Buffer;
++    for (i = 0; i < data->rdh.nCount && SUCCEEDED(hr); ++i)
++    {
++        rect = rects[i];
++        OffsetRect( &rect, origin.x, origin.y );
++        hr = drawing_surface_write_tiles( surface, bitmap, &origin, &rect );
++    }
++done:
++    free( data );
++    if (copied) DeleteObject( copied );
++    ID2D1Bitmap1_Release( bitmap );
++    return hr;
++}
++
+ static HRESULT drawing_surface_publish_bitmap( struct composition_drawing_surface *surface )
+ {
+     D2D1_BITMAP_PROPERTIES1 properties = {0};
+@@ -13191,9 +13297,33 @@ static HRESULT WINAPI composition_drawing_surface_interop_Resize( ICompositionDr
+ static HRESULT WINAPI composition_drawing_surface_interop_Scroll( ICompositionDrawingSurfaceInterop *iface,
+         const RECT *scroll_rect, const RECT *clip_rect, INT offset_x, INT offset_y )
+ {
+-    FIXME( "iface %p, scroll_rect %s, clip_rect %s, offset {%d, %d}.\n",
+-            iface, wine_dbgstr_rect( scroll_rect ), wine_dbgstr_rect( clip_rect ), offset_x, offset_y );
+-    return E_NOTIMPL;
++    struct composition_drawing_surface *impl = impl_from_ICompositionDrawingSurfaceInterop( iface );
++    RECT bounds = {0, 0, impl->size.Width, impl->size.Height}, source, destination;
++    HRESULT hr;
++
++    FIXME( "iface %p, scroll_rect %s, clip_rect %s, offset {%d, %d}, size {%ld, %ld}, virtual %d.\n", iface,
++            wine_dbgstr_rect( scroll_rect ), wine_dbgstr_rect( clip_rect ), offset_x, offset_y,
++            bounds.right, bounds.bottom, impl->virtual );
++    if (impl->drawing) return D2DERR_WRONG_STATE;
++    source = scroll_rect ? *scroll_rect : bounds;
++    if (source.left < 0 || source.top < 0 || source.right > bounds.right || source.bottom > bounds.bottom)
++        return E_INVALIDARG;
++    if (offset_x >= bounds.right || offset_x <= -bounds.right ||
++            offset_y >= bounds.bottom || offset_y <= -bounds.bottom) return S_OK;
++    /* clip_rect limits both the pixels that move and the place where they end. */
++    if (clip_rect && !IntersectRect( &source, &source, clip_rect )) return S_OK;
++    destination = source;
++    OffsetRect( &destination, offset_x, offset_y );
++    if (!IntersectRect( &destination, &destination, clip_rect ? clip_rect : &bounds )) return S_OK;
++    if (!IntersectRect( &destination, &destination, &bounds )) return S_OK;
++    if (!offset_x && !offset_y) return S_OK;
++    /* Nothing was drawn yet. */
++    if (!impl->context || (impl->virtual ? list_empty( &impl->tiles ) : !impl->bitmap || !impl->committed_bitmap))
++        return S_OK;
++    hr = drawing_surface_scroll( impl, &destination, offset_x, offset_y );
++    if (SUCCEEDED(hr)) compositor_notify_commit_needed( impl_from_ICompositor( impl->compositor ) );
++    else ERR( "scroll failed, hr %#lx.\n", hr );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI composition_drawing_surface_interop_ResumeDraw( ICompositionDrawingSurfaceInterop *iface )

@@ -1,0 +1,160 @@
+diff -ru a/dlls/webservices/reader.c b/dlls/webservices/reader.c
+--- a/dlls/webservices/reader.c
++++ b/dlls/webservices/reader.c
+@@ -5338,6 +5338,22 @@
+     return S_OK;
+ }
+ 
++/* check whether the current element has no content at all */
++static HRESULT is_empty_element( struct reader *reader, BOOL *empty )
++{
++    struct reader_pos pos;
++    HRESULT hr;
++
++    *empty = FALSE;
++    if (node_type( reader->current ) != WS_XML_NODE_TYPE_ELEMENT) return S_OK;
++
++    save_reader_position( reader, &pos );
++    if ((hr = read_next_node( reader )) != S_OK) return hr;
++    *empty = node_type( reader->current ) == WS_XML_NODE_TYPE_END_ELEMENT;
++    restore_reader_position( reader, &pos );
++    return S_OK;
++}
++
+ static HRESULT read_type_wsz( struct reader *reader, WS_TYPE_MAPPING mapping,
+                               const WS_XML_STRING *localname, const WS_XML_STRING *ns,
+                               const WS_WSZ_DESCRIPTION *desc, WS_READ_OPTION option,
+@@ -5353,7 +5369,22 @@
+         return E_NOTIMPL;
+     }
+     if ((hr = get_text( reader, mapping, localname, ns, &text, found )) != S_OK) return hr;
+-    if (*found && (hr = text_to_wsz( text, heap, &str )) != S_OK) return hr;
++    if (*found)
++    {
++        if ((hr = text_to_wsz( text, heap, &str )) != S_OK) return hr;
++    }
++    else if (mapping == WS_ELEMENT_TYPE_MAPPING)
++    {
++        BOOL empty;
++
++        /* an element that is present but empty is returned as an empty string */
++        if ((hr = is_empty_element( reader, &empty )) != S_OK) return hr;
++        if (empty)
++        {
++            if (!(str = ws_alloc_zero( heap, sizeof(*str) ))) return WS_E_QUOTA_EXCEEDED;
++            *found = TRUE;
++        }
++    }
+ 
+     switch (option)
+     {
+diff -ru a/dlls/webservices/tests/reader.c b/dlls/webservices/tests/reader.c
+--- a/dlls/webservices/tests/reader.c
++++ b/dlls/webservices/tests/reader.c
+@@ -4552,6 +4552,98 @@
+     WsFreeHeap( heap );
+ }
+ 
++static void test_empty_wsz_field(void)
++{
++    static const struct
++    {
++        const char  *xml;
++        const WCHAR *a;
++        const WCHAR *b;
++    }
++    tests[] =
++    {
++        { "<t><a>x</a><b>y</b></t>",       L"x",  L"y"  },
++        { "<t><a></a><b>y</b></t>",        L"",   L"y"  },
++        { "<t><a/><b>y</b></t>",           L"",   L"y"  },
++        { "<t><b>y</b></t>",               NULL,  L"y"  },
++        { "<t><a>x</a><b></b></t>",        L"x",  L""   },
++        { "<t><a>x</a><b/></t>",           L"x",  L""   },
++        { "<t><a>x</a></t>",               L"x",  NULL  },
++        { "<t><a/><b/></t>",               L"",   L""   },
++        { "<t>\n <a/>\n <b/>\n</t>",       L"",   L""   },
++        { "<t></t>",                       NULL,  NULL  },
++    };
++    static WS_XML_STRING ns = {0, NULL}, str_a = {1, (BYTE *)"a"}, str_b = {1, (BYTE *)"b"};
++    HRESULT hr;
++    WS_HEAP *heap;
++    WS_XML_READER *reader;
++    WS_STRUCT_DESCRIPTION s;
++    WS_FIELD_DESCRIPTION f, f2, *fields[2];
++    struct test
++    {
++        WCHAR *a;
++        WCHAR *b;
++    } *test;
++    ULONG i;
++
++    hr = WsCreateHeap( 1 << 16, 0, NULL, 0, &heap, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    hr = WsCreateReader( NULL, 0, &reader, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    memset( &f, 0, sizeof(f) );
++    f.mapping   = WS_ELEMENT_FIELD_MAPPING;
++    f.localName = &str_a;
++    f.ns        = &ns;
++    f.type      = WS_WSZ_TYPE;
++    f.offset    = FIELD_OFFSET(struct test, a);
++    f.options   = WS_FIELD_OPTIONAL;
++    fields[0] = &f;
++
++    memset( &f2, 0, sizeof(f2) );
++    f2.mapping   = WS_ELEMENT_FIELD_MAPPING;
++    f2.localName = &str_b;
++    f2.ns        = &ns;
++    f2.type      = WS_WSZ_TYPE;
++    f2.offset    = FIELD_OFFSET(struct test, b);
++    f2.options   = WS_FIELD_OPTIONAL;
++    fields[1] = &f2;
++
++    memset( &s, 0, sizeof(s) );
++    s.size       = sizeof(struct test);
++    s.alignment  = TYPE_ALIGNMENT(struct test);
++    s.fields     = fields;
++    s.fieldCount = 2;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%lu", i );
++
++        hr = set_input( reader, tests[i].xml, strlen(tests[i].xml) );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        hr = WsReadToStartElement( reader, NULL, NULL, NULL, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++
++        test = NULL;
++        hr = WsReadType( reader, WS_ELEMENT_TYPE_MAPPING, WS_STRUCT_TYPE, &s,
++                         WS_READ_REQUIRED_POINTER, heap, &test, sizeof(test), NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        if (hr == S_OK)
++        {
++            if (tests[i].a) ok( test->a && !lstrcmpW( test->a, tests[i].a ), "got a %s\n", wine_dbgstr_w(test->a) );
++            else ok( !test->a, "got a %s\n", wine_dbgstr_w(test->a) );
++            if (tests[i].b) ok( test->b && !lstrcmpW( test->b, tests[i].b ), "got b %s\n", wine_dbgstr_w(test->b) );
++            else ok( !test->b, "got b %s\n", wine_dbgstr_w(test->b) );
++        }
++
++        winetest_pop_context();
++    }
++
++    WsFreeReader( reader );
++    WsFreeHeap( heap );
++}
++
+ static void test_WsReadBytes(void)
+ {
+     HRESULT hr;
+@@ -7650,6 +7742,7 @@
+     test_WsSetReaderPosition();
+     test_entities();
+     test_field_options();
++    test_empty_wsz_field();
+     test_WsReadBytes();
+     test_WsReadChars();
+     test_WsReadCharsUtf8();

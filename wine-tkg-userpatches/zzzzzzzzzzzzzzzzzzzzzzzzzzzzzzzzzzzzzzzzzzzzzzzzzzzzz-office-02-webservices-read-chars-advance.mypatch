@@ -1,0 +1,188 @@
+diff -ru a/dlls/webservices/reader.c b/dlls/webservices/reader.c
+--- a/dlls/webservices/reader.c
++++ b/dlls/webservices/reader.c
+@@ -7543,6 +7543,27 @@
+     return S_OK;
+ }
+ 
++/* move past a text node that has been read completely, up to more text or the next start or end element */
++static HRESULT read_text_advance( struct reader *reader )
++{
++    HRESULT hr;
++
++    for (;;)
++    {
++        if ((hr = read_node( reader )) != S_OK) return hr;
++        reader->text_conv_offset = 0;
++        switch (node_type( reader->current ))
++        {
++        case WS_XML_NODE_TYPE_COMMENT:
++        case WS_XML_NODE_TYPE_CDATA:
++        case WS_XML_NODE_TYPE_END_CDATA:
++            break;
++        default:
++            return S_OK;
++        }
++    }
++}
++
+ /**************************************************************************
+  *          WsReadBytes		[webservices.@]
+  */
+@@ -7642,23 +7663,22 @@
+     }
+ 
+     *count = 0;
+-    if (node_type( reader->current ) == WS_XML_NODE_TYPE_TEXT && chars)
++    if (!chars) goto done;
++
++    /* text is read up to the next start or end element, or until the buffer is full */
++    while (*count < max_count && node_type( reader->current ) == WS_XML_NODE_TYPE_TEXT)
+     {
+         const WS_XML_TEXT_NODE *text = (const WS_XML_TEXT_NODE *)reader->current;
+         WS_XML_UTF16_TEXT utf16;
+-        HRESULT hr;
++        ULONG len;
+ 
+         if ((hr = utf8_to_utf16( (const WS_XML_UTF8_TEXT *)text->text, &utf16 )) != S_OK) goto done;
+-        if (reader->text_conv_offset == utf16.byteCount / sizeof(WCHAR))
+-        {
+-            free( utf16.bytes );
+-            hr = read_node( reader );
+-            goto done;
+-        }
+-        *count = min( utf16.byteCount / sizeof(WCHAR) - reader->text_conv_offset, max_count );
+-        memcpy( chars, utf16.bytes + reader->text_conv_offset * sizeof(WCHAR), *count * sizeof(WCHAR) );
+-        reader->text_conv_offset += *count;
++        len = min( utf16.byteCount / sizeof(WCHAR) - reader->text_conv_offset, max_count - *count );
++        memcpy( chars + *count, utf16.bytes + reader->text_conv_offset * sizeof(WCHAR), len * sizeof(WCHAR) );
++        reader->text_conv_offset += len;
++        *count += len;
+         free( utf16.bytes );
++        if (*count < max_count && (hr = read_text_advance( reader )) != S_OK) goto done;
+     }
+ 
+ done:
+@@ -7700,19 +7720,19 @@
+     }
+ 
+     *count = 0;
+-    if (node_type( reader->current ) == WS_XML_NODE_TYPE_TEXT && bytes)
++    if (!bytes) goto done;
++
++    /* text is read up to the next start or end element, or until the buffer is full */
++    while (*count < max_count && node_type( reader->current ) == WS_XML_NODE_TYPE_TEXT)
+     {
+         const WS_XML_TEXT_NODE *text = (const WS_XML_TEXT_NODE *)reader->current;
+         const WS_XML_UTF8_TEXT *utf8 = (const WS_XML_UTF8_TEXT *)text->text;
++        ULONG len = min( utf8->value.length - reader->text_conv_offset, max_count - *count );
+ 
+-        if (reader->text_conv_offset == utf8->value.length)
+-        {
+-            hr = read_node( reader );
+-            goto done;
+-        }
+-        *count = min( utf8->value.length - reader->text_conv_offset, max_count );
+-        memcpy( bytes, utf8->value.bytes + reader->text_conv_offset, *count );
+-        reader->text_conv_offset += *count;
++        memcpy( bytes + *count, utf8->value.bytes + reader->text_conv_offset, len );
++        reader->text_conv_offset += len;
++        *count += len;
++        if (*count < max_count && (hr = read_text_advance( reader )) != S_OK) goto done;
+     }
+ 
+ done:
+diff -ru a/dlls/webservices/tests/reader.c b/dlls/webservices/tests/reader.c
+--- a/dlls/webservices/tests/reader.c
++++ b/dlls/webservices/tests/reader.c
+@@ -4997,6 +4997,82 @@
+     WsFreeReader( reader );
+ }
+ 
++static void test_read_chars_advance(void)
++{
++    static const struct
++    {
++        const char      *xml;
++        ULONG            max;
++        const char      *text;
++        WS_XML_NODE_TYPE type;
++    }
++    tests[] =
++    {
++        { "<t>text</t>",                    10, "text",     WS_XML_NODE_TYPE_END_ELEMENT },
++        { "<t>text</t>",                     5, "text",     WS_XML_NODE_TYPE_END_ELEMENT },
++        { "<t>text</t>",                     4, "text",     WS_XML_NODE_TYPE_TEXT },
++        { "<t>text</t>",                     2, "te",       WS_XML_NODE_TYPE_TEXT },
++        { "<t>text<u/></t>",                10, "text",     WS_XML_NODE_TYPE_ELEMENT },
++        { "<t>te<!--c-->xt</t>",            10, "text",     WS_XML_NODE_TYPE_END_ELEMENT },
++        { "<t>te<![CDATA[xt]]></t>",        10, "text",     WS_XML_NODE_TYPE_END_ELEMENT },
++        { "<t>a&amp;b</t>",                 10, "a&b",      WS_XML_NODE_TYPE_END_ELEMENT },
++        { "<t></t>",                        10, "",         WS_XML_NODE_TYPE_END_ELEMENT },
++    };
++    WS_XML_READER *reader;
++    const WS_XML_NODE *node;
++    WCHAR bufW[16], textW[16];
++    char buf[16];
++    ULONG count, i;
++    HRESULT hr;
++
++    hr = WsCreateReader( NULL, 0, &reader, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%lu", i );
++        MultiByteToWideChar( CP_ACP, 0, tests[i].text, -1, textW, ARRAY_SIZE(textW) );
++
++        hr = set_input( reader, tests[i].xml, strlen(tests[i].xml) );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        hr = WsReadToStartElement( reader, NULL, NULL, NULL, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        hr = WsReadStartElement( reader, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++
++        count = 0xdeadbeef;
++        memset( bufW, 0, sizeof(bufW) );
++        hr = WsReadChars( reader, bufW, tests[i].max, &count, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( count == strlen(tests[i].text), "got %lu\n", count );
++        ok( !lstrcmpW( bufW, textW ), "got %s\n", wine_dbgstr_w(bufW) );
++        hr = WsGetReaderNode( reader, &node, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( node->nodeType == tests[i].type, "got %u\n", node->nodeType );
++
++        hr = set_input( reader, tests[i].xml, strlen(tests[i].xml) );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        hr = WsReadToStartElement( reader, NULL, NULL, NULL, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        hr = WsReadStartElement( reader, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++
++        count = 0xdeadbeef;
++        memset( buf, 0, sizeof(buf) );
++        hr = WsReadCharsUtf8( reader, (BYTE *)buf, tests[i].max, &count, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( count == strlen(tests[i].text), "got %lu\n", count );
++        ok( !strcmp( buf, tests[i].text ), "got %s\n", buf );
++        hr = WsGetReaderNode( reader, &node, NULL );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( node->nodeType == tests[i].type, "got %u\n", node->nodeType );
++
++        winetest_pop_context();
++    }
++
++    WsFreeReader( reader );
++}
++
+ static void test_WsReadQualifiedName(void)
+ {
+     static const char utf8[] = {'<','a','>',0xc3,0xab,'<','/','a','>',0};
+@@ -7746,6 +7822,7 @@
+     test_WsReadBytes();
+     test_WsReadChars();
+     test_WsReadCharsUtf8();
++    test_read_chars_advance();
+     test_WsReadQualifiedName();
+     test_WsReadAttribute();
+     test_WsSkipNode();

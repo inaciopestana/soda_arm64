@@ -1,0 +1,41 @@
+diff --git a/dlls/windows.security.authentication.onlineid/unixlib.c b/dlls/windows.security.authentication.onlineid/unixlib.c
+index 83e94008..69e7feb3 100644
+--- a/dlls/windows.security.authentication.onlineid/unixlib.c
++++ b/dlls/windows.security.authentication.onlineid/unixlib.c
+@@ -123,7 +123,7 @@ static NTSTATUS exchange( void *args )
+     LONGLONG deadline = monotonic_ms() + 620000;
+     NTSTATUS status;
+     size_t path_length;
+-    int fd = -1, directory_fd = -1;
++    int ret, fd = -1, directory_fd = -1;
+ 
+     params->response_size = 0;
+     if (!socket_path || !*socket_path) return STATUS_OBJECT_NAME_NOT_FOUND;
+@@ -166,7 +166,26 @@ static NTSTATUS exchange( void *args )
+         status = errno_status( errno );
+         goto done;
+     }
+-    if (connect( fd, (struct sockaddr *)&address, offsetof(struct sockaddr_un, sun_path) + path_length + 1 ) < 0)
++    for (;;)
++    {
++        LARGE_INTEGER timeout = {0};
++
++        ret = connect( fd, (struct sockaddr *)&address, offsetof(struct sockaddr_un, sun_path) + path_length + 1 );
++        /* a full listen queue is reported at once on a non-blocking Unix socket, wait for the bridge to accept */
++        if (!ret || errno != EAGAIN) break;
++        if (cancel && NtWaitForSingleObject( cancel, FALSE, &timeout ) == STATUS_SUCCESS)
++        {
++            status = STATUS_CANCELLED;
++            goto done;
++        }
++        if (monotonic_ms() >= deadline)
++        {
++            status = STATUS_IO_TIMEOUT;
++            goto done;
++        }
++        poll( NULL, 0, 20 );
++    }
++    if (ret < 0)
+     {
+         int error = 0;
+         socklen_t size = sizeof(error);

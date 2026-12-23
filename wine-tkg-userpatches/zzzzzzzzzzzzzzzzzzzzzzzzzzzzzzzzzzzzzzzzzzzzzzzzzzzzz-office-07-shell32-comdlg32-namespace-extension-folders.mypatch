@@ -1,0 +1,656 @@
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -620,6 +620,212 @@
+     return hr;
+ }
+ 
++/* Folders of namespace extensions can represent a location on a web server. The parsing names of
++ * such a folder and of its items are URLs, so the file system functions cannot be used for them. */
++static WCHAR *get_url_from_pidl(LPCITEMIDLIST pidl)
++{
++    WCHAR *name;
++
++    if(FAILED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &name)))
++        return NULL;
++    if(PathIsURLW(name) && !UrlIsFileUrlW(name))
++        return name;
++
++    CoTaskMemFree(name);
++    return NULL;
++}
++
++static HRESULT parse_folder_item(FileDialogImpl *This, IShellFolder *folder, const WCHAR *name,
++                                 DWORD mode, LPITEMIDLIST *pidl)
++{
++    BIND_OPTS opts = { sizeof(opts) };
++    IBindCtx *bind_ctx = NULL;
++    WCHAR *buffer;
++    HRESULT hr;
++
++    *pidl = NULL;
++    if(mode)
++    {
++        hr = CreateBindCtx(0, &bind_ctx);
++        if(FAILED(hr))
++            return hr;
++        opts.grfMode = mode;
++        IBindCtx_SetBindOptions(bind_ctx, &opts);
++    }
++
++    if((buffer = StrDupW(name)))
++    {
++        hr = IShellFolder_ParseDisplayName(folder, This->dlg_hwnd, bind_ctx, buffer, NULL, pidl, NULL);
++        if(SUCCEEDED(hr) && !*pidl)
++            hr = E_FAIL;
++        LocalFree(buffer);
++    }
++    else
++        hr = E_OUTOFMEMORY;
++
++    if(bind_ctx)
++        IBindCtx_Release(bind_ctx);
++    TRACE("%s, mode %#lx: %#lx\n", debugstr_w(name), mode, hr);
++    return hr;
++}
++
++static BOOL is_missing_item(HRESULT hr)
++{
++    return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
++}
++
++/* Find an item by its name among the ones that are displayed, that doesn't need to query the server. */
++static LPITEMIDLIST find_displayed_item(FileDialogImpl *This, IShellFolder *folder, const WCHAR *name, BOOL *is_folder)
++{
++    LPITEMIDLIST pidl = NULL;
++    IFolderView *view;
++    int i, count;
++
++    if(FAILED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
++        return NULL;
++    if(FAILED(IFolderView_ItemCount(view, SVGIO_ALLVIEW, &count)))
++        count = 0;
++
++    for(i = 0; i < count && !pidl; i++)
++    {
++        SFGAOF attributes = SFGAO_FOLDER;
++        WCHAR *item_name = NULL;
++        STRRET str;
++
++        if(FAILED(IFolderView_Item(view, i, &pidl)))
++        {
++            pidl = NULL;
++            continue;
++        }
++        if(SUCCEEDED(IShellFolder_GetDisplayNameOf(folder, pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &str)) &&
++           SUCCEEDED(StrRetToStrW(&str, pidl, &item_name)) && !lstrcmpiW(item_name, name) &&
++           SUCCEEDED(IShellFolder_GetAttributesOf(folder, 1, (LPCITEMIDLIST *)&pidl, &attributes)))
++        {
++            *is_folder = !!(attributes & SFGAO_FOLDER);
++        }
++        else
++        {
++            ILFree(pidl);
++            pidl = NULL;
++        }
++        CoTaskMemFree(item_name);
++    }
++
++    IFolderView_Release(view);
++    return pidl;
++}
++
++static HRESULT find_folder_item(FileDialogImpl *This, IShellFolder *folder, const WCHAR *name,
++                                LPITEMIDLIST *pidl, BOOL *is_folder)
++{
++    SFGAOF attributes = SFGAO_FOLDER;
++    HRESULT hr;
++
++    *is_folder = FALSE;
++    if((*pidl = find_displayed_item(This, folder, name, is_folder)))
++        return S_OK;
++
++    hr = parse_folder_item(This, folder, name, 0, pidl);
++    if(SUCCEEDED(hr) && SUCCEEDED(IShellFolder_GetAttributesOf(folder, 1, (LPCITEMIDLIST *)pidl, &attributes)))
++        *is_folder = !!(attributes & SFGAO_FOLDER);
++    return hr;
++}
++
++/* Decide what to do with a name typed while an URL folder is displayed. On return pidl is the item to
++ * open or to save, or the folder to browse to, and exists tells whether it can already be there. */
++static int validate_url_folder_item(FileDialogImpl *This, LPCITEMIDLIST folder_pidl, const WCHAR *name,
++                                    const WCHAR *ext, LPITEMIDLIST *pidl, BOOL *exists)
++{
++    BOOL is_folder = FALSE, pick_folders = !!(This->options & FOS_PICKFOLDERS);
++    BOOL save = This->dlg_type == ITEMDLG_TYPE_SAVE;
++    int action = ONOPEN_BROWSE;
++    LPITEMIDLIST child = NULL;
++    WCHAR *filename = NULL;
++    IShellFolder *folder;
++    HRESULT hr = S_OK;
++
++    *pidl = NULL;
++    *exists = FALSE;
++
++    if(wcspbrk(name, L"*?"))
++        return ONOPEN_SEARCH;
++
++    hr = SHBindToObject(NULL, folder_pidl, NULL, &IID_IShellFolder, (void **)&folder);
++    if(FAILED(hr))
++    {
++        ERR("Failed to bind to the current folder: %#lx\n", hr);
++        return ONOPEN_BROWSE;
++    }
++
++    if(ext && !pick_folders && lstrcmpiW(PathFindExtensionW(name), ext))
++    {
++        UINT len = lstrlenW(name) + lstrlenW(ext) + 1;
++
++        if(!(filename = malloc(len * sizeof(WCHAR))))
++            goto done;
++        lstrcpyW(filename, name);
++        lstrcatW(filename, ext);
++    }
++
++    if(save && filename)
++    {
++        /* Without the extension the name can only stand for a folder. */
++        child = find_displayed_item(This, folder, name, &is_folder);
++        if(!is_folder)
++        {
++            ILFree(child);
++            name = filename;
++            hr = find_folder_item(This, folder, name, &child, &is_folder);
++        }
++    }
++    else
++    {
++        hr = find_folder_item(This, folder, name, &child, &is_folder);
++        if(is_missing_item(hr) && filename)
++        {
++            name = filename;
++            hr = find_folder_item(This, folder, name, &child, &is_folder);
++        }
++    }
++
++    if(child && is_folder && !pick_folders)
++    {
++        *pidl = ILCombine(folder_pidl, child);
++        goto done;
++    }
++
++    if(child)
++        *exists = TRUE;
++    else
++    {
++        if(!save && is_missing_item(hr))
++        {
++            FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++            goto done;
++        }
++
++        /* If the folder could not tell whether the item is there assume that it is, so that nothing
++         * is overwritten without asking. */
++        *exists = !is_missing_item(hr);
++        hr = parse_folder_item(This, folder, name, STGM_CREATE, &child);
++        if(FAILED(hr))
++        {
++            WARN("Failed to create an item for %s: %#lx\n", debugstr_w(name), hr);
++            FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_INVALID_FILENAME);
++            goto done;
++        }
++    }
++
++    if((*pidl = ILCombine(folder_pidl, child)))
++        action = ONOPEN_OPEN;
++
++done:
++    ILFree(child);
++    free(filename);
++    IShellFolder_Release(folder);
++    return action;
++}
++
+ static HRESULT on_default_action(FileDialogImpl *This)
+ {
+     IShellFolder *psf_parent, *psf_desktop;
+@@ -627,7 +833,9 @@
+     LPITEMIDLIST current_folder;
+     LPWSTR fn_iter, files = NULL, tmp_files, filter = NULL;
+     UINT file_count = 0, len, i;
+-    BOOL new_url_items = FALSE;
++    BOOL new_url_items = FALSE, url_folder_items = FALSE, url_item_exists = FALSE;
++    LPITEMIDLIST browse_pidl = NULL;
++    WCHAR *folder_url;
+     int open_action;
+     HRESULT hr, ret = E_FAIL;
+ 
+@@ -650,7 +858,9 @@
+ 
+     TRACE("Acting on %d file(s).\n", file_count);
+ 
+-    pidla = malloc(sizeof(LPITEMIDLIST) * file_count);
++    folder_url = get_url_from_pidl(current_folder);
++
++    pidla = calloc(file_count, sizeof(*pidla));
+     open_action = ONOPEN_OPEN;
+     fn_iter = files;
+ 
+@@ -662,6 +872,34 @@
+ 
+         /* Internet URLs are not relative to the current folder. */
+         is_url = PathIsURLW(fn_iter) && !UrlIsFileUrlW(fn_iter);
++        if(!is_url && folder_url && PathIsRelativeW(fn_iter))
++        {
++            WCHAR extbuf[MAX_PATH], *newext = NULL;
++            BOOL exists;
++
++            if(This->current_filter)
++                newext = get_first_ext_from_spec(extbuf, This->current_filter);
++            if(!newext && This->default_ext)
++            {
++                swprintf(extbuf, ARRAY_SIZE(extbuf), L".%s", This->default_ext);
++                newext = extbuf;
++            }
++
++            open_action = validate_url_folder_item(This, current_folder, fn_iter, newext, &pidla[i], &exists);
++            if(open_action == ONOPEN_SEARCH)
++                filter = fn_iter;
++            else if(open_action == ONOPEN_BROWSE)
++                browse_pidl = pidla[i];
++            else
++            {
++                url_folder_items = TRUE;
++                url_item_exists |= exists;
++                new_url_items |= !exists;
++            }
++
++            fn_iter += lstrlenW(fn_iter) + 1;
++            continue;
++        }
+         if(is_url)
+         {
+             lstrcpynW(canon_filename, fn_iter, MAX_PATH);
+@@ -747,7 +985,7 @@
+     }
+ 
+ 
+-    if((This->options & FOS_PICKFOLDERS) && open_action == ONOPEN_BROWSE)
++    if((This->options & FOS_PICKFOLDERS) && open_action == ONOPEN_BROWSE && !folder_url)
+         open_action = ONOPEN_OPEN; /* FIXME: Multiple folders? */
+ 
+     switch(open_action)
+@@ -757,11 +995,16 @@
+         break;
+ 
+     case ONOPEN_BROWSE:
+-        hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
++        hr = S_OK;
++        if(psf_parent)
++        {
++            hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
++            IShellFolder_Release(psf_parent);
++        }
++        else if(browse_pidl)
++            hr = IExplorerBrowser_BrowseToIDList(This->peb, browse_pidl, SBSP_ABSOLUTE);
+         if(FAILED(hr))
+             ERR("Failed to browse to directory: %08lx\n", hr);
+-
+-        IShellFolder_Release(psf_parent);
+         break;
+ 
+     case ONOPEN_OPEN:
+@@ -809,7 +1052,7 @@
+                     hr = IShellItemArray_GetItemAt(This->psia_results, i, &shellitem);
+                     if (SUCCEEDED(hr))
+                     {
+-                        if (shell_item_exists(shellitem))
++                        if (url_folder_items ? url_item_exists : shell_item_exists(shellitem))
+                             hr = events_OnOverwrite(This, shellitem);
+ 
+                         IShellItem_Release(shellitem);
+@@ -832,6 +1075,7 @@
+ 
+     /* Clean up */
+     free(files);
++    CoTaskMemFree(folder_url);
+     ILFree(current_folder);
+     for(i = 0; i < file_count; i++)
+         ILFree(pidla[i]);
+@@ -2364,7 +2608,32 @@
+ 
+ static LRESULT on_browse_up(FileDialogImpl *This)
+ {
++    LPITEMIDLIST pidl = NULL;
++    WCHAR *url = NULL, *path;
++    BOOL is_root = FALSE;
++
+     TRACE("%p\n", This);
++
++    if(This->psi_folder && SUCCEEDED(SHGetIDListFromObject((IUnknown *)This->psi_folder, &pidl)))
++    {
++        /* The first component of the path identifies the storage, there's nothing to list above it. */
++        if((url = get_url_from_pidl(pidl)) && (path = wcsstr(url, L"://")))
++        {
++            path = wcschr(path + 3, '/');
++            if(path) path = wcschr(path + 1, '/');
++            is_root = !path || !path[1];
++        }
++        CoTaskMemFree(url);
++        ILFree(pidl);
++    }
++
++    if(is_root && SUCCEEDED(SHGetSpecialFolderLocation(This->dlg_hwnd, CSIDL_DESKTOP, &pidl)))
++    {
++        IExplorerBrowser_BrowseToIDList(This->peb, pidl, SBSP_ABSOLUTE);
++        ILFree(pidl);
++        return FALSE;
++    }
++
+     IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_PARENT);
+     return FALSE;
+ }
+@@ -3702,6 +3971,7 @@
+                                                        IShellView *shv, ULONG uChange )
+ {
+     FileDialogImpl *This = impl_from_ICommDlgBrowser3(iface);
++    IFolderView2 *folder_view;
+     IDataObject *new_selection;
+     HRESULT hr;
+     TRACE("%p (%p, %lx)\n", This, shv, uChange);
+@@ -3720,13 +3990,22 @@
+         {
+             hr = SHCreateShellItemArrayFromDataObject(new_selection, &IID_IShellItemArray,
+                                                       (void**)&This->psia_selection);
++            IDataObject_Release(new_selection);
++        }
++        else
++        {
++            /* Not every namespace extension provides a data object. */
++            hr = IShellView_QueryInterface(shv, &IID_IFolderView2, (void**)&folder_view);
+             if(SUCCEEDED(hr))
+             {
+-                fill_filename_from_selection(This);
+-                events_OnSelectionChange(This);
++                hr = IFolderView2_GetSelection(folder_view, FALSE, &This->psia_selection);
++                IFolderView2_Release(folder_view);
+             }
+-
+-            IDataObject_Release(new_selection);
++        }
++        if(SUCCEEDED(hr))
++        {
++            fill_filename_from_selection(This);
++            events_OnSelectionChange(This);
+         }
+         break;
+     default:
+--- a/dlls/shell32/ebrowser.c
++++ b/dlls/shell32/ebrowser.c
+@@ -1529,17 +1529,36 @@
+     return IExplorerBrowser_Release(&This->IExplorerBrowser_iface);
+ }
+ 
+-static HRESULT WINAPI ICommDlgBrowser3_fnOnDefaultCommand(ICommDlgBrowser3 *iface,
+-                                                          IShellView *shv)
++/* The item id lists of namespace extensions are opaque, ask the folder about them. */
++static BOOL is_browsable_folder(IShellView *view, LPCITEMIDLIST pidl)
+ {
+-    ExplorerBrowserImpl *This = impl_from_ICommDlgBrowser3(iface);
++    SFGAOF attributes = SFGAO_FOLDER | SFGAO_STREAM;
++    IFolderView *folder_view;
++    IShellFolder *folder;
++    HRESULT hr;
++
++    if (_ILIsFolder(pidl) || _ILIsDrive(pidl) || _ILIsSpecialFolder(pidl)) return TRUE;
++
++    if (FAILED(IShellView_QueryInterface(view, &IID_IFolderView, (void **)&folder_view))) return FALSE;
++    hr = IFolderView_GetFolder(folder_view, &IID_IShellFolder, (void **)&folder);
++    IFolderView_Release(folder_view);
++    if (FAILED(hr)) return FALSE;
++
++    hr = IShellFolder_GetAttributesOf(folder, 1, &pidl, &attributes);
++    IShellFolder_Release(folder);
++    return SUCCEEDED(hr) && (attributes & (SFGAO_FOLDER | SFGAO_STREAM)) == SFGAO_FOLDER;
++}
++
++static HRESULT get_default_command_item(IShellView *view, LPITEMIDLIST *pidl)
++{
++    IFolderView *folder_view;
+     IDataObject *pdo;
+     HRESULT hr;
+-    HRESULT ret = S_FALSE;
++    int item;
+ 
+-    TRACE("%p (%p)\n", This, shv);
++    *pidl = NULL;
+ 
+-    hr = IShellView_GetItemObject(shv, SVGIO_SELECTION, &IID_IDataObject, (void**)&pdo);
++    hr = IShellView_GetItemObject(view, SVGIO_SELECTION, &IID_IDataObject, (void**)&pdo);
+     if(SUCCEEDED(hr))
+     {
+         FORMATETC fmt;
+@@ -1556,21 +1575,47 @@
+         if(SUCCEEDED(hr))
+         {
+             LPIDA pida = GlobalLock(medium.hGlobal);
+-            LPCITEMIDLIST pidl_child = (LPCITEMIDLIST) ((LPBYTE)pida+pida->aoffset[1]);
+ 
+-            /* Handle folders by browsing to them. */
+-            if(_ILIsFolder(pidl_child) || _ILIsDrive(pidl_child) || _ILIsSpecialFolder(pidl_child))
+-            {
+-                IExplorerBrowser_BrowseToIDList(&This->IExplorerBrowser_iface, pidl_child, SBSP_RELATIVE);
+-                ret = S_OK;
+-            }
++            *pidl = ILClone((LPCITEMIDLIST) ((LPBYTE)pida+pida->aoffset[1]));
+             GlobalUnlock(medium.hGlobal);
+             GlobalFree(medium.hGlobal);
++            return *pidl ? S_OK : E_OUTOFMEMORY;
++        }
++    }
++
++    /* Not every namespace extension provides a data object. */
++    hr = IShellView_QueryInterface(view, &IID_IFolderView, (void **)&folder_view);
++    if(FAILED(hr)) return hr;
++    hr = IFolderView_GetFocusedItem(folder_view, &item);
++    if(hr == S_OK)
++        hr = IFolderView_Item(folder_view, item, pidl);
++    else if(SUCCEEDED(hr))
++        hr = E_FAIL;
++    IFolderView_Release(folder_view);
++    return hr;
++}
++
++static HRESULT WINAPI ICommDlgBrowser3_fnOnDefaultCommand(ICommDlgBrowser3 *iface,
++                                                          IShellView *shv)
++{
++    ExplorerBrowserImpl *This = impl_from_ICommDlgBrowser3(iface);
++    HRESULT ret = S_FALSE;
++    LPITEMIDLIST pidl;
++
++    TRACE("%p (%p)\n", This, shv);
++
++    if(SUCCEEDED(get_default_command_item(shv, &pidl)))
++    {
++        /* Handle folders by browsing to them. */
++        if(is_browsable_folder(shv, pidl))
++        {
++            IExplorerBrowser_BrowseToIDList(&This->IExplorerBrowser_iface, pidl, SBSP_RELATIVE);
++            ret = S_OK;
+         }
+-        else
+-            ERR("Failed to get data from IDataObject.\n");
+-    } else
+-        ERR("Failed to get IDataObject.\n");
++        ILFree(pidl);
++    }
++    else
++        ERR("Failed to get the selected item.\n");
+ 
+     /* If we didn't handle the default command, check if we have a
+      * client that does */
+--- a/dlls/shell32/iconcache.c
++++ b/dlls/shell32/iconcache.c
+@@ -660,7 +660,11 @@
+ 	{
+ 	  if (SUCCEEDED(IExtractIconW_GetIconLocation(ei, uFlags, szIconFile, MAX_PATH, &iSourceIndex, &dwFlags)))
+ 	  {
+-	    *pIndex = SIC_GetIconIndex(szIconFile, iSourceIndex, uFlags);
++	    /* "*" means that the location is already an index in the system image list */
++	    if ((dwFlags & GIL_NOTFILENAME) && !wcscmp(szIconFile, L"*"))
++	      *pIndex = iSourceIndex;
++	    else
++	      *pIndex = SIC_GetIconIndex(szIconFile, iSourceIndex, uFlags);
+ 	    ret = TRUE;
+ 	  }
+ 	  IExtractIconW_Release(ei);
+--- a/dlls/shell32/shlview.c
++++ b/dlls/shell32/shlview.c
+@@ -58,6 +58,7 @@
+ #include "wine/debug.h"
+ 
+ #include "docobj.h"
++#include "propkey.h"
+ #include "pidl.h"
+ #include "shell32_main.h"
+ #include "shellfolder.h"
+@@ -465,6 +466,87 @@
+     if (details) IShellDetails_Release(details);
+ }
+ 
++/* Convert a value returned by IShellFolder2::GetDetailsEx to the text that is displayed for it. */
++static BOOL format_details_value(const SHCOLUMNID *scid, const VARIANT *value, WCHAR *buffer, UINT size)
++{
++    SYSTEMTIME utc, st;
++    WCHAR date[64], time[64];
++    LONG index;
++    BSTR str;
++
++    buffer[0] = 0;
++
++    switch (V_VT(value))
++    {
++    case VT_BSTR:
++        if (V_BSTR(value)) lstrcpynW(buffer, V_BSTR(value), size);
++        return TRUE;
++
++    case VT_DATE:
++        if (!VariantTimeToSystemTime(V_DATE(value), &utc)) return FALSE;
++        if (!SystemTimeToTzSpecificLocalTime(NULL, &utc, &st)) st = utc;
++        if (!GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, date, ARRAY_SIZE(date)) ||
++            !GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &st, NULL, time, ARRAY_SIZE(time)))
++            return FALSE;
++        swprintf(buffer, size, L"%s %s", date, time);
++        return TRUE;
++
++    case VT_UI4:
++    case VT_UI8:
++        if (IsEqualGUID(&scid->fmtid, &PKEY_Size.fmtid) && scid->pid == PKEY_Size.pid)
++            StrFormatKBSizeW(V_VT(value) == VT_UI4 ? V_UI4(value) : V_UI8(value), buffer, size);
++        else
++            swprintf(buffer, size, L"%I64u", V_VT(value) == VT_UI4 ? (ULONGLONG)V_UI4(value) : V_UI8(value));
++        return TRUE;
++
++    case VT_ARRAY | VT_BSTR:
++        if (SafeArrayGetDim(V_ARRAY(value)) != 1 || FAILED(SafeArrayGetLBound(V_ARRAY(value), 1, &index)) ||
++            FAILED(SafeArrayGetElement(V_ARRAY(value), &index, &str)))
++            return FALSE;
++        if (str) lstrcpynW(buffer, str, size);
++        SysFreeString(str);
++        return TRUE;
++
++    case VT_EMPTY:
++        return TRUE;
++
++    default:
++        FIXME("unsupported type %#x\n", V_VT(value));
++        return FALSE;
++    }
++}
++
++/* Namespace extensions may only describe their columns in GetDetailsOf() and
++ * provide the item values through GetDisplayNameOf() and GetDetailsEx(). */
++static BOOL ShellView_GetItemDetailsEx(IShellViewImpl *This, LPCITEMIDLIST pidl, UINT column, WCHAR *buffer, UINT size)
++{
++    SHCOLUMNID scid;
++    VARIANT value;
++    STRRET str;
++    BOOL ret;
++
++    if (!This->pSF2Parent || !size) return FALSE;
++
++    if (FAILED(IShellFolder2_MapColumnToSCID(This->pSF2Parent, column, &scid)))
++    {
++        if (column) return FALSE;
++        scid = *(const SHCOLUMNID *)&PKEY_ItemNameDisplay;
++    }
++
++    if (IsEqualGUID(&scid.fmtid, &PKEY_ItemNameDisplay.fmtid) && scid.pid == PKEY_ItemNameDisplay.pid)
++    {
++        if (FAILED(IShellFolder_GetDisplayNameOf(This->pSFParent, pidl, SHGDN_NORMAL | SHGDN_INFOLDER, &str)))
++            return FALSE;
++        return SUCCEEDED(StrRetToBufW(&str, pidl, buffer, size));
++    }
++
++    VariantInit(&value);
++    if (IShellFolder2_GetDetailsEx(This->pSF2Parent, pidl, &scid, &value) != S_OK) return FALSE;
++    ret = format_details_value(&scid, &value, buffer, size);
++    VariantClear(&value);
++    return ret;
++}
++
+ /* LVM_SORTITEMS callback used when initially inserting items */
+ static INT CALLBACK ShellView_CompareItems(LPARAM lParam1, LPARAM lParam2, LPARAM lpData)
+ {
+@@ -1415,6 +1497,13 @@
+ 	          WARN("IShellFolder2/IShellDetails not supported\n");
+ 	      }
+ 
++	      if (hr != S_OK && lpnmh->code == LVN_GETDISPINFOW &&
++	          ShellView_GetItemDetailsEx(This, pidl, lpdi->item.iSubItem, lpdi->item.pszText, lpdi->item.cchTextMax))
++	      {
++	          TRACE("-- property text=%s\n", debugstr_w(lpdi->item.pszText));
++	          goto details_done;
++	      }
++
+ 	      if (hr != S_OK)
+ 	      {
+ 	          /* set to empty on failure */
+@@ -1434,6 +1523,7 @@
+                   StrRetToBufA(&sd.str, NULL, lpdiA->item.pszText, lpdiA->item.cchTextMax);
+                   TRACE("-- text=%s\n", lpdiA->item.pszText);
+               }
++details_done: ;
+ 	    }
+ 
+ 	    if(lpdi->item.mask & LVIF_IMAGE)	/* image requested */
+@@ -2728,6 +2818,7 @@
+ 
+     item.mask = LVIF_PARAM;
+     item.iItem = index;
++    item.iSubItem = 0;
+ 
+     if (SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&item))
+     {
+@@ -3032,8 +3123,20 @@
+     IShellItemArray **array)
+ {
+     IShellViewImpl *This = impl_from_IFolderView2(iface);
+-    FIXME("(%p)->(%d %p), stub\n", This, none_implies_folder, array);
+-    return E_NOTIMPL;
++    UINT count;
++
++    TRACE("(%p)->(%d %p)\n", This, none_implies_folder, array);
++
++    *array = NULL;
++    count = ShellView_GetSelections(This);
++    if (!count)
++    {
++        if (none_implies_folder) FIXME("returning the folder is not supported\n");
++        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++    }
++    if (!This->apidl) return E_OUTOFMEMORY;
++
++    return SHCreateShellItemArray(NULL, This->pSFParent, count, (PCUITEMID_CHILD_ARRAY)This->apidl, array);
+ }
+ 
+ static HRESULT WINAPI FolderView2_GetSelectionState(IFolderView2 *iface, PCUITEMID_CHILD pidl,

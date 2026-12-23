@@ -1,0 +1,132 @@
+ole32: Don't flush the ILockBytes of read-only or invalid storages.
+
+Office wraps an IStream in an ILockBytes, calls StgOpenStorageOnILockBytes() to
+check whether a document is a compound file, and keeps using the stream if it
+isn't. Its ILockBytes::Flush() commits and invalidates the stream, so Word
+crashed when opening a .docx from OneDrive.
+
+diff --git a/dlls/ole32/storage32.c b/dlls/ole32/storage32.c
+index d3f4760..fd94794 100644
+--- a/dlls/ole32/storage32.c
++++ b/dlls/ole32/storage32.c
+@@ -5119,6 +5119,11 @@ static HRESULT StorageImpl_Flush(StorageBaseImpl *storage)
+   HRESULT hr;
+   TRACE("(%p)\n", This);
+ 
++  /* There is nothing to write back. Don't call ILockBytes::Flush(): Office
++   * implements it as a commit that makes the underlying stream unusable. */
++  if (STGM_ACCESS_MODE(This->base.openFlags) == STGM_READ)
++    return S_OK;
++
+   hr = BlockChainStream_Flush(This->smallBlockRootChain);
+ 
+   if (SUCCEEDED(hr))
+@@ -5152,7 +5157,8 @@ static void StorageImpl_Destroy(StorageBaseImpl* iface)
+   int i;
+   TRACE("(%p)\n", This);
+ 
+-  StorageImpl_Flush(iface);
++  if (!This->base.reverted)
++    StorageImpl_Flush(iface);
+ 
+   StorageImpl_Invalidate(iface);
+ 
+@@ -5303,6 +5309,8 @@ static HRESULT StorageImpl_Construct(
+ 
+   if (FAILED(hr))
+   {
++    /* The ILockBytes doesn't contain a storage, don't flush it on release. */
++    This->base.reverted = TRUE;
+     IStorage_Release(&This->base.IStorage_iface);
+     *result = NULL;
+   }
+diff --git a/dlls/ole32/tests/storage32.c b/dlls/ole32/tests/storage32.c
+index cb77b02..ccea35b 100644
+--- a/dlls/ole32/tests/storage32.c
++++ b/dlls/ole32/tests/storage32.c
+@@ -63,6 +63,7 @@ typedef struct TestLockBytes {
+     HRESULT lock_hr;
+     ULONG locks_supported;
+     ULONG lock_called;
++    ULONG flush_called;
+ } TestLockBytes;
+ 
+ static inline TestLockBytes *impl_from_ILockBytes(ILockBytes *iface)
+@@ -152,6 +153,8 @@ static HRESULT WINAPI TestLockBytes_WriteAt(ILockBytes *iface,
+ 
+ static HRESULT WINAPI TestLockBytes_Flush(ILockBytes *iface)
+ {
++    TestLockBytes *This = impl_from_ILockBytes(iface);
++    This->flush_called++;
+     return S_OK;
+ }
+ 
+@@ -3833,6 +3836,7 @@ static void test_custom_lockbytes(void)
+     IStream* stm;
+     BYTE invalid_data[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A };
+     ULARGE_INTEGER offset = {0};
++    char buffer[16];
+ 
+     CreateTestLockBytes(&lockbytes);
+ 
+@@ -3898,6 +3902,7 @@ static void test_custom_lockbytes(void)
+ 
+     if (stg)
+         IStorage_Release(stg);
++    ok(!lockbytes->flush_called, "unexpected call to Flush\n");
+     DeleteTestLockBytes(lockbytes);
+ 
+     /*test empty lockbytes with different mode*/
+@@ -3908,6 +3913,7 @@ static void test_custom_lockbytes(void)
+ 
+     if (stg)
+         IStorage_Release(stg);
++    ok(!lockbytes->flush_called, "unexpected call to Flush\n");
+     DeleteTestLockBytes(lockbytes);
+ 
+     /*test invalid lockbytes*/
+@@ -3921,6 +3927,7 @@ static void test_custom_lockbytes(void)
+ 
+     if (stg)
+         IStorage_Release(stg);
++    ok(!lockbytes->flush_called, "unexpected call to Flush\n");
+     DeleteTestLockBytes(lockbytes);
+ 
+     /*test invalid lockbytes with different mode*/
+@@ -3934,6 +3941,36 @@ static void test_custom_lockbytes(void)
+ 
+     if (stg)
+         IStorage_Release(stg);
++    ok(!lockbytes->flush_called, "unexpected call to Flush\n");
++    DeleteTestLockBytes(lockbytes);
++
++    /* a storage opened for reading has nothing to flush */
++    CreateTestLockBytes(&lockbytes);
++
++    hr = StgCreateDocfileOnILockBytes(&lockbytes->ILockBytes_iface, STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE, 0, &stg);
++    ok(hr == S_OK, "StgCreateDocfileOnILockBytes failed %lx\n", hr);
++    hr = IStorage_CreateStream(stg, stmname, STGM_SHARE_EXCLUSIVE|STGM_READWRITE, 0, 0, &stm);
++    ok(hr == S_OK, "IStorage_CreateStream failed %lx\n", hr);
++    IStream_Write(stm, "Hello World!", 12, NULL);
++    IStream_Release(stm);
++    lockbytes->flush_called = 0;
++    hr = IStorage_Commit(stg, 0);
++    ok(hr == S_OK, "IStorage_Commit failed %lx\n", hr);
++    ok(lockbytes->flush_called, "expected Flush to be called\n");
++    IStorage_Release(stg);
++
++    lockbytes->flush_called = 0;
++    hr = StgOpenStorageOnILockBytes(&lockbytes->ILockBytes_iface, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg);
++    ok(hr == S_OK, "StgOpenStorageOnILockBytes failed: %lx\n", hr);
++    hr = IStorage_OpenStream(stg, stmname, NULL, STGM_SHARE_EXCLUSIVE|STGM_READ, 0, &stm);
++    ok(hr == S_OK, "IStorage_OpenStream failed %lx\n", hr);
++    memset(buffer, 0, sizeof(buffer));
++    hr = IStream_Read(stm, buffer, 12, NULL);
++    ok(hr == S_OK, "IStream_Read failed %lx\n", hr);
++    ok(!strcmp(buffer, "Hello World!"), "got %s\n", wine_dbgstr_a(buffer));
++    IStream_Release(stm);
++    IStorage_Release(stg);
++    ok(!lockbytes->flush_called, "unexpected call to Flush\n");
+     DeleteTestLockBytes(lockbytes);
+ }
+ 

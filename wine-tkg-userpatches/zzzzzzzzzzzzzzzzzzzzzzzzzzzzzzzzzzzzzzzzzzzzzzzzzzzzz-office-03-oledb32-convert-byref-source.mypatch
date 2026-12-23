@@ -1,0 +1,138 @@
+oledb32: Support DBTYPE_BYREF source types in IDataConvert.
+
+Microsoft Office 2105 (Csi.dll through ACEOLEDB) binds string and binary
+columns of the Office Document Cache (CentralTable.accdb) by reference.
+Without this every SetData fails with E_NOTIMPL, reported by Office as a
+write conflict, and no OneDrive document can be opened.
+
+--- a/dlls/oledb32/convert.c
++++ b/dlls/oledb32/convert.c
+@@ -185,6 +185,17 @@
+         return S_OK;
+     }
+ 
++    if(src_type & DBTYPE_BYREF)
++    {
++        /* the source buffer holds a pointer to the data */
++        if(IDataConvert_CanConvert(iface, src_type, dst_type) != S_OK)
++            return DB_E_UNSUPPORTEDCONVERSION;
++        if(!src) return E_INVALIDARG;
++        return IDataConvert_DataConvert(iface, src_type & ~DBTYPE_BYREF, dst_type, src_len, dst_len,
++                                        *(void **)src, dst, dst_max_len, src_status, dst_status,
++                                        precision, scale, flags);
++    }
++
+     if(src_type == DBTYPE_VARIANT && V_VT((VARIANT*)src) == VT_NULL)
+     {
+         if(dst_type == DBTYPE_VARIANT)
+@@ -1469,6 +1480,13 @@
+ 
+     *dst_len = 110;
+ 
++    if(src_type & DBTYPE_BYREF)
++    {
++        /* the source buffer holds a pointer to the data */
++        if(src) src = *(void **)src;
++        src_type &= ~DBTYPE_BYREF;
++    }
++
+     if(src_type == DBTYPE_VARIANT && V_VT((VARIANT*)src) == VT_NULL)
+         return S_OK;
+ 
+@@ -1561,6 +1579,10 @@
+     case DBTYPE_BYTES:
+         switch (src_type)
+         {
++        case DBTYPE_BYTES:
++            if(src_len)
++                *dst_len = *src_len;
++            break;
+         case DBTYPE_VARIANT:
+             if(V_VT((VARIANT*)src) == VT_BSTR)
+                 *dst_len = (SysStringLen(V_BSTR((VARIANT*)src))) / sizeof(WCHAR);
+--- a/dlls/oledb32/tests/convert.c
++++ b/dlls/oledb32/tests/convert.c
+@@ -4266,6 +4266,75 @@
+     ok(dst == 1.0, "got %f\n", dst);
+ }
+ 
++static void test_convert_from_byref(void)
++{
++    WCHAR str[] = L"file name", buf[32], *wptr = str, *wdst;
++    BYTE bytes[] = {0, 1, 2, 3, 0xff}, bbuf[8], *bptr = bytes;
++    DBLENGTH src_len, dst_len;
++    DBSTATUS status;
++    HRESULT hr;
++    BSTR bstr;
++
++    /* DBTYPE_BYREF | DBTYPE_WSTR */
++    src_len = 4 * sizeof(WCHAR);
++    dst_len = 0xdead;
++    hr = IDataConvert_GetConversionSize(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_WSTR, &src_len, &dst_len, &wptr);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(dst_len == 5 * sizeof(WCHAR), "got %Id\n", dst_len);
++
++    dst_len = 0xdead;
++    hr = IDataConvert_GetConversionSize(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_WSTR, NULL, &dst_len, &wptr);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(dst_len == sizeof(str), "got %Id\n", dst_len);
++
++    memset(buf, 0xcc, sizeof(buf));
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_WSTR, 4 * sizeof(WCHAR), &dst_len,
++                                  &wptr, buf, sizeof(buf), 0, &status, 0, 0, 0);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(status == DBSTATUS_S_OK, "got %08lx\n", status);
++    ok(dst_len == 4 * sizeof(WCHAR), "got %Id\n", dst_len);
++    ok(!lstrcmpW(buf, L"file"), "got %s\n", wine_dbgstr_w(buf));
++
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_WSTR, 0, &dst_len,
++                                  &wptr, buf, sizeof(buf), 0, &status, 0, 0, DBDATACONVERT_LENGTHFROMNTS);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(dst_len == sizeof(str) - sizeof(WCHAR), "got %Id\n", dst_len);
++    ok(!lstrcmpW(buf, str), "got %s\n", wine_dbgstr_w(buf));
++
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_BSTR, 4 * sizeof(WCHAR), &dst_len,
++                                  &wptr, &bstr, sizeof(bstr), 0, &status, 0, 0, 0);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(!lstrcmpW(bstr, L"file"), "got %s\n", wine_dbgstr_w(bstr));
++    SysFreeString(bstr);
++
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_BYREF | DBTYPE_WSTR, 4 * sizeof(WCHAR),
++                                  &dst_len, &wptr, &wdst, sizeof(wdst), 0, &status, 0, 0, 0);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(wdst != str && !lstrcmpW(wdst, L"file"), "got %s\n", wine_dbgstr_w(wdst));
++    CoTaskMemFree(wdst);
++
++    /* a null source never looks at the pointer */
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_WSTR, DBTYPE_WSTR, 0, &dst_len,
++                                  NULL, buf, sizeof(buf), DBSTATUS_S_ISNULL, &status, 0, 0, 0);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(status == DBSTATUS_S_ISNULL, "got %08lx\n", status);
++
++    /* DBTYPE_BYREF | DBTYPE_BYTES */
++    src_len = sizeof(bytes);
++    dst_len = 0xdead;
++    hr = IDataConvert_GetConversionSize(convert, DBTYPE_BYREF | DBTYPE_BYTES, DBTYPE_BYTES, &src_len, &dst_len, &bptr);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(dst_len == sizeof(bytes), "got %Id\n", dst_len);
++
++    memset(bbuf, 0xcc, sizeof(bbuf));
++    hr = IDataConvert_DataConvert(convert, DBTYPE_BYREF | DBTYPE_BYTES, DBTYPE_BYTES, sizeof(bytes), &dst_len,
++                                  &bptr, bbuf, sizeof(bbuf), 0, &status, 0, 0, 0);
++    ok(hr == S_OK, "got %08lx\n", hr);
++    ok(status == DBSTATUS_S_OK, "got %08lx\n", status);
++    ok(dst_len == sizeof(bytes), "got %Id\n", dst_len);
++    ok(!memcmp(bbuf, bytes, sizeof(bytes)) && bbuf[5] == 0xcc, "wrong data\n");
++}
++
+ START_TEST(convert)
+ {
+     HRESULT hr;
+@@ -4309,6 +4378,7 @@
+     test_converttoiunknown();
+     test_converttonumeric();
+     test_converttodate();
++    test_convert_from_byref();
+ 
+     IDataConvert_Release(convert);
+ 

@@ -1,0 +1,2215 @@
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -37,9 +37,15 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+ static IDCompositionVisual *dcomp_visual_from_visual( IVisual *iface );
++static void visual_set_parent( IVisual *iface, IVisual *parent );
++static void visual_clear_parent( IVisual *iface, IVisual *parent );
+ static void surface_brush_bind( ICompositionSurfaceBrush *iface, IDCompositionVisual *visual );
+ static BOOL composition_brush_contains( ICompositionBrush *brush, ICompositionBrush *target, UINT depth );
+ static BOOL composition_brush_is_gradient( ICompositionBrush *brush );
++static HRESULT expression_animation_evaluate( IExpressionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, struct expression_value *value );
++static HRESULT composition_object_bind_animation( ICompositionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, IExpressionAnimation **binding, struct expression_value *value );
+ static HRESULT scalar_key_frame_animation_get_final_value( ICompositionAnimation *animation,
+         FLOAT *value );
+ static HRESULT boolean_key_frame_animation_get_final_value( ICompositionAnimation *animation,
+@@ -47,7 +53,6 @@
+ static HRESULT vector3_key_frame_animation_get_final_value( ICompositionAnimation *animation,
+         struct Vector3 *value );
+ 
+-static HRESULT expression_animation_get_vector( IExpressionAnimation *animation, struct Vector3 *value );
+ HRESULT expression_animation_clone( IExpressionAnimation *animation, IExpressionAnimation **result );
+ static HRESULT expression_animation_get_scalar( IExpressionAnimation *animation, FLOAT *value );
+ 
+@@ -308,6 +313,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -811,6 +817,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IVisualCollection_AddRef( &impl->IVisualCollection_iface );
+@@ -902,6 +909,7 @@
+         IVisual_AddRef(child);
+         impl->items[index] = child;
+         ++impl->count;
++        if (impl->owner) visual_set_parent(child, impl->owner);
+         if (impl->dcomp_parent && (dcomp_child = dcomp_visual_from_visual(child)))
+         {
+             if (index) dcomp_reference = dcomp_visual_from_visual(impl->items[index - 1]);
+@@ -958,6 +966,7 @@
+             IDCompositionVisual *dcomp_child = dcomp_visual_from_visual( child );
+             if (dcomp_child) IDCompositionVisual_RemoveVisual( impl->dcomp_parent, dcomp_child );
+         }
++        if (impl->owner) visual_clear_parent( impl->items[i], impl->owner );
+         IVisual_Release( impl->items[i] );
+         memmove( impl->items + i, impl->items + i + 1,
+                  (impl->count - i - 1) * sizeof(*impl->items) );
+@@ -972,7 +981,12 @@
+     struct visual_collection *impl = impl_from_IVisualCollection( iface );
+ 
+     if (impl->dcomp_parent) IDCompositionVisual_RemoveAllVisuals( impl->dcomp_parent );
+-    while (impl->count) IVisual_Release( impl->items[--impl->count] );
++    while (impl->count)
++    {
++        --impl->count;
++        if (impl->owner) visual_clear_parent( impl->items[impl->count], impl->owner );
++        IVisual_Release( impl->items[impl->count] );
++    }
+     return S_OK;
+ }
+ 
+@@ -1000,6 +1014,7 @@
+         return S_OK;
+     }
+     *out = NULL;
++    ui_scroll_trace_missing( __func__, iid );
+     return E_NOINTERFACE;
+ }
+ 
+@@ -1243,9 +1258,22 @@
+     ICompositionObject ICompositionObject_iface;
+     ICompositor *compositor;
+     FLOAT bottom, left, right, top;
++    IExpressionAnimation *bindings[4];
+     LONG ref;
+ };
+ 
++static const struct
++{
++    const WCHAR *name;
++    SIZE_T offset;
++} inset_clip_components[] =
++{
++    {L"BottomInset", offsetof(struct inset_clip, bottom)},
++    {L"LeftInset", offsetof(struct inset_clip, left)},
++    {L"RightInset", offsetof(struct inset_clip, right)},
++    {L"TopInset", offsetof(struct inset_clip, top)},
++};
++
+ static inline struct inset_clip *impl_from_IInsetClip( IInsetClip *iface )
+ {
+     return CONTAINING_RECORD( iface, struct inset_clip, IInsetClip_iface );
+@@ -1276,6 +1304,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IInsetClip_AddRef( iface );
+@@ -1291,9 +1320,12 @@
+ {
+     struct inset_clip *impl = impl_from_IInsetClip( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT i;
+ 
+     if (!ref)
+     {
++        for (i = 0; i < ARRAY_SIZE(impl->bindings); ++i)
++            if (impl->bindings[i]) IExpressionAnimation_Release( impl->bindings[i] );
+         ICompositor_Release( impl->compositor );
+         free( impl );
+     }
+@@ -1477,20 +1509,68 @@
+     return S_OK;
+ }
+ 
++static UINT inset_clip_component_index( HSTRING name )
++{
++    const WCHAR *property = WindowsGetStringRawBuffer( name, NULL );
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(inset_clip_components); ++i)
++        if (!wcscmp( property, inset_clip_components[i].name )) break;
++    return i;
++}
++
+ static HRESULT WINAPI inset_clip_composition_object_StartAnimation( ICompositionObject *iface,
+         HSTRING name, ICompositionAnimation *animation )
+ {
++    struct inset_clip *impl = inset_clip_from_ICompositionObject( iface );
++    struct expression_value current = {1}, value;
++    UINT i;
++
+     TRACE( "iface %p, name %s, animation %p.\n", iface, debugstr_hstring( name ), animation );
++    ui_scroll_trace_animation( "clip", impl, name, animation );
++    if (!name || !animation) return S_OK;
++    i = inset_clip_component_index( name );
++    if (i == ARRAY_SIZE(inset_clip_components)) return S_OK;
++    current.f[0] = *(FLOAT *)((BYTE *)impl + inset_clip_components[i].offset);
++    if (SUCCEEDED(composition_object_bind_animation( animation, iface, &current, &impl->bindings[i], &value )) &&
++            value.count == 1)
++        *(FLOAT *)((BYTE *)impl + inset_clip_components[i].offset) = value.f[0];
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI inset_clip_composition_object_StopAnimation( ICompositionObject *iface,
+         HSTRING name )
+ {
++    struct inset_clip *impl = inset_clip_from_ICompositionObject( iface );
++    UINT i;
++
+     TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    if (!name) return S_OK;
++    i = inset_clip_component_index( name );
++    if (i < ARRAY_SIZE(inset_clip_components) && impl->bindings[i])
++    {
++        IExpressionAnimation_Release( impl->bindings[i] );
++        impl->bindings[i] = NULL;
++    }
+     return S_OK;
+ }
+ 
++static void inset_clip_update( struct inset_clip *impl )
++{
++    struct expression_value current = {1}, value;
++    FLOAT *field;
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(inset_clip_components); ++i)
++    {
++        if (!impl->bindings[i]) continue;
++        field = (FLOAT *)((BYTE *)impl + inset_clip_components[i].offset);
++        current.f[0] = *field;
++        if (SUCCEEDED(expression_animation_evaluate( impl->bindings[i], &impl->ICompositionObject_iface,
++                &current, &value )) && value.count == 1) *field = value.f[0];
++    }
++}
++
+ static const ICompositionObjectVtbl inset_clip_composition_object_vtbl =
+ {
+     inset_clip_composition_object_QueryInterface,
+@@ -1637,11 +1717,13 @@
+     ICompositionBrush *brush;
+     ICompositionClip *clip;
+     IVisual *parent_for_transform;
++    struct sprite_visual *parent; /* weak, protected by visual_graph_cs */
+     IExpressionAnimation *scale_expression;
+     IExpressionAnimation *offset_expression;
+     IExpressionAnimation *center_expression;
+     IExpressionAnimation *size_expression;
+-    IExpressionAnimation *component_expressions[11];
++    IExpressionAnimation *transform_expression;
++    IExpressionAnimation *component_expressions[27];
+     struct Vector2 anchor_point;
+     struct Vector2 relative_size_adjustment;
+     struct Vector3 center_point;
+@@ -1678,6 +1760,18 @@
+     return sprite_visual_from_IVisual( iface )->dcomp_visual;
+ }
+ 
++static void visual_set_parent( IVisual *iface, IVisual *parent )
++{
++    sprite_visual_from_IVisual( iface )->parent = sprite_visual_from_IVisual( parent );
++}
++
++static void visual_clear_parent( IVisual *iface, IVisual *parent )
++{
++    struct sprite_visual *impl = sprite_visual_from_IVisual( iface );
++
++    if (impl->parent == sprite_visual_from_IVisual( parent )) impl->parent = NULL;
++}
++
+ static inline struct sprite_visual *sprite_visual_from_IContainerVisual( IContainerVisual *iface )
+ {
+     return CONTAINING_RECORD( iface, struct sprite_visual, IContainerVisual_iface );
+@@ -1732,6 +1826,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -1775,12 +1870,19 @@
+             if (impl->component_expressions[i]) IExpressionAnimation_Release( impl->component_expressions[i] );
+         if (impl->scale_expression) IExpressionAnimation_Release( impl->scale_expression );
+         if (impl->offset_expression) IExpressionAnimation_Release( impl->offset_expression );
++        if (impl->transform_expression) IExpressionAnimation_Release( impl->transform_expression );
+         if (impl->center_expression) IExpressionAnimation_Release( impl->center_expression );
+         if (impl->size_expression) IExpressionAnimation_Release( impl->size_expression );
+         if (impl->clip) ICompositionClip_Release( impl->clip );
+         if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
+         EnterCriticalSection(&visual_graph_cs);
+-        if (impl->children) impl_from_IVisualCollection(impl->children)->owner = NULL;
++        if (impl->children)
++        {
++            struct visual_collection *children = impl_from_IVisualCollection(impl->children);
++
++            for (i = 0; i < children->count; ++i) visual_clear_parent(children->items[i], &impl->IVisual_iface);
++            children->owner = NULL;
++        }
+         LeaveCriticalSection(&visual_graph_cs);
+         WindowsDeleteString(impl->comment);
+         if (impl->implicit_animations) IInspectable_Release(impl->implicit_animations);
+@@ -1925,6 +2027,22 @@
+     {L"CenterPoint.X", offsetof(struct sprite_visual, center_point.X)},
+     {L"CenterPoint.Y", offsetof(struct sprite_visual, center_point.Y)},
+     {L"CenterPoint.Z", offsetof(struct sprite_visual, center_point.Z)},
++    {L"TransformMatrix._11", offsetof(struct sprite_visual, transform_matrix.M11)},
++    {L"TransformMatrix._12", offsetof(struct sprite_visual, transform_matrix.M12)},
++    {L"TransformMatrix._13", offsetof(struct sprite_visual, transform_matrix.M13)},
++    {L"TransformMatrix._14", offsetof(struct sprite_visual, transform_matrix.M14)},
++    {L"TransformMatrix._21", offsetof(struct sprite_visual, transform_matrix.M21)},
++    {L"TransformMatrix._22", offsetof(struct sprite_visual, transform_matrix.M22)},
++    {L"TransformMatrix._23", offsetof(struct sprite_visual, transform_matrix.M23)},
++    {L"TransformMatrix._24", offsetof(struct sprite_visual, transform_matrix.M24)},
++    {L"TransformMatrix._31", offsetof(struct sprite_visual, transform_matrix.M31)},
++    {L"TransformMatrix._32", offsetof(struct sprite_visual, transform_matrix.M32)},
++    {L"TransformMatrix._33", offsetof(struct sprite_visual, transform_matrix.M33)},
++    {L"TransformMatrix._34", offsetof(struct sprite_visual, transform_matrix.M34)},
++    {L"TransformMatrix._41", offsetof(struct sprite_visual, transform_matrix.M41)},
++    {L"TransformMatrix._42", offsetof(struct sprite_visual, transform_matrix.M42)},
++    {L"TransformMatrix._43", offsetof(struct sprite_visual, transform_matrix.M43)},
++    {L"TransformMatrix._44", offsetof(struct sprite_visual, transform_matrix.M44)},
+ };
+ 
+ static UINT visual_component_index( const WCHAR *name )
+@@ -1936,6 +2054,20 @@
+     return i;
+ }
+ 
++static HRESULT visual_get_final_vector( struct sprite_visual *impl, const WCHAR *property,
++        ICompositionAnimation *animation, struct Vector3 *vector )
++{
++    struct expression_value current = {3}, final;
++
++    if (!wcscmp( property, L"Offset" )) memcpy( current.f, &impl->offset, sizeof(impl->offset) );
++    else if (!wcscmp( property, L"Scale" )) memcpy( current.f, &impl->scale, sizeof(impl->scale) );
++    else if (!wcscmp( property, L"CenterPoint" )) memcpy( current.f, &impl->center_point, sizeof(impl->center_point) );
++    if (FAILED(composition_animation_get_final_value( animation, &impl->ICompositionObject_iface, &current, &final )) ||
++            final.count != 3) return vector3_key_frame_animation_get_final_value( animation, vector );
++    memcpy( vector, final.f, sizeof(*vector) );
++    return S_OK;
++}
++
+ static HRESULT WINAPI sprite_visual_composition_object_StartAnimation( ICompositionObject *iface,
+         HSTRING name, ICompositionAnimation *animation )
+ {
+@@ -1949,6 +2081,7 @@
+     UINT component;
+ 
+     TRACE( "iface %p, name %s, animation %p.\n", iface, debugstr_hstring( name ), animation );
++    ui_scroll_trace_animation( "visual", impl, name, animation );
+     if (!name || !animation) return E_INVALIDARG;
+     property = WindowsGetStringRawBuffer( name, NULL );
+     component = visual_component_index( property );
+@@ -1963,7 +2096,14 @@
+         }
+         else
+         {
+-            if (FAILED(hr = scalar_key_frame_animation_get_final_value( animation, &value ))) return hr;
++            struct expression_value current = {1}, final;
++
++            current.f[0] = *(FLOAT *)((BYTE *)impl + visual_components[component].offset);
++            if (FAILED(composition_animation_get_final_value( animation, iface, &current, &final )) || final.count != 1)
++            {
++                if (FAILED(hr = scalar_key_frame_animation_get_final_value( animation, &value ))) return hr;
++            }
++            else value = final.f[0];
+             copy = NULL;
+             *(FLOAT *)((BYTE *)impl + visual_components[component].offset) = value;
+         }
+@@ -1976,6 +2116,7 @@
+     else if (!wcscmp( property, L"Offset" )) binding = &impl->offset_expression;
+     else if (!wcscmp( property, L"CenterPoint" )) binding = &impl->center_expression;
+     else if (!wcscmp( property, L"Size" )) binding = &impl->size_expression;
++    else if (!wcscmp( property, L"TransformMatrix" )) binding = &impl->transform_expression;
+     if (binding)
+     {
+         if (*binding) IExpressionAnimation_Release( *binding );
+@@ -1997,7 +2138,7 @@
+     else if (!wcscmp( property, L"IsVisible" ) &&
+             SUCCEEDED(boolean_key_frame_animation_get_final_value( animation, &visible )))
+         impl->visible = visible;
+-    else if (SUCCEEDED(vector3_key_frame_animation_get_final_value( animation, &vector )))
++    else if (SUCCEEDED(visual_get_final_vector( impl, property, animation, &vector )))
+     {
+         if (!wcscmp( property, L"Offset" )) impl->offset = vector;
+         else if (!wcscmp( property, L"Scale" )) impl->scale = vector;
+@@ -2024,6 +2165,7 @@
+     else if (!wcscmp( property, L"Offset" )) binding = &impl->offset_expression;
+     else if (!wcscmp( property, L"CenterPoint" )) binding = &impl->center_expression;
+     else if (!wcscmp( property, L"Size" )) binding = &impl->size_expression;
++    else if (!wcscmp( property, L"TransformMatrix" )) binding = &impl->transform_expression;
+     if (binding && *binding)
+     {
+         IExpressionAnimation_Release( *binding );
+@@ -2163,6 +2305,22 @@
+     return TRUE;
+ }
+ 
++/* WINE_UI_ROLA: the properties that can move a layer. */
++static void visual_trace_property( struct sprite_visual *impl, const char *name, const void *data, SIZE_T size )
++{
++    const FLOAT *f = data;
++
++    if (!ui_scroll_trace_enabled()) return;
++    if (!strcmp( name, "Offset" ))
++        ui_scroll_trace( "put visual=%p Offset=%.1f,%.1f size=%.0fx%.0f anim=%d\n", impl, f[0], f[1],
++                impl->size.X, impl->size.Y, !!impl->offset_expression );
++    else if (!strcmp( name, "TransformMatrix" ))
++        ui_scroll_trace( "put visual=%p TransformMatrix=%.3f,%.3f,%.1f,%.1f size=%.0fx%.0f anim=%d\n", impl, f[0], f[5],
++                f[12], f[13], impl->size.X, impl->size.Y, !!impl->transform_expression );
++    else if (!strcmp( name, "AnchorPoint" ) || !strcmp( name, "Scale" ))
++        ui_scroll_trace( "put visual=%p %s=%.3f,%.3f\n", impl, name, f[0], f[1] );
++}
++
+ #define VISUAL_PROPERTY(name, type, field) \
+     static HRESULT WINAPI visual_get_##name( IVisual *iface, type *value ) \
+     { \
+@@ -2175,6 +2333,7 @@
+         struct sprite_visual *impl = sprite_visual_from_IVisual(iface); \
+         if (visual_property_equal(L## #name,&impl->field,&value,sizeof(value))) return S_OK; \
+         impl->field = value; \
++        visual_trace_property(impl,#name,&impl->field,sizeof(impl->field)); \
+         return visual_apply_implicit_animation(impl,L## #name); \
+     }
+ 
+@@ -2314,6 +2473,7 @@
+ {
+     struct sprite_visual *impl = sprite_visual_from_IVisual2( iface );
+ 
++    ui_scroll_trace( "put visual=%p ParentForTransform=%p\n", impl, value ? sprite_visual_from_IVisual( value ) : NULL );
+     if (value) IVisual_AddRef( value );
+     if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
+     impl->parent_for_transform = value;
+@@ -2329,7 +2489,10 @@
+     } \
+     static HRESULT WINAPI visual2_put_##name( IVisual2 *iface, type value ) \
+     { \
+-        sprite_visual_from_IVisual2( iface )->field = value; \
++        struct sprite_visual *impl = sprite_visual_from_IVisual2( iface ); \
++        if (memcmp( &impl->field, &value, sizeof(value) )) \
++            ui_scroll_trace( "put visual=%p " #name "=%.3f,%.3f\n", impl, value.X, value.Y ); \
++        impl->field = value; \
+         return S_OK; \
+     }
+ 
+@@ -2476,6 +2639,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -2589,6 +2753,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -2929,6 +3094,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -3187,6 +3353,7 @@
+ {
+     FIXME( "iface %p, name %s, animation %p: animating surface brush properties is not supported.\n",
+            iface, debugstr_hstring( name ), animation );
++    ui_scroll_trace_animation( "pincel", iface, name, animation );
+     return InterlockedCompareExchange( &surface_brush_from_ICompositionObject( iface )->closed, 0, 0 )
+             ? RO_E_CLOSED : S_OK;
+ }
+@@ -3328,6 +3495,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -3799,6 +3967,8 @@
+ struct property_value
+ {
+     HSTRING name;
++    IExpressionAnimation *binding;
++    BOOL evaluating;
+     enum property_value_type type;
+     union
+     {
+@@ -3848,6 +4018,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -3867,7 +4038,11 @@
+ 
+     if (!ref)
+     {
+-        for (i = 0; i < impl->count; ++i) WindowsDeleteString( impl->values[i].name );
++        for (i = 0; i < impl->count; ++i)
++        {
++            if (impl->values[i].binding) IExpressionAnimation_Release( impl->values[i].binding );
++            WindowsDeleteString( impl->values[i].name );
++        }
+         free( impl->values );
+         ICompositor_Release( impl->compositor );
+         free( impl );
+@@ -3935,11 +4110,72 @@
+         if (FAILED(hr = WindowsDuplicateString( name, &entry->name ))) return hr;
+         ++impl->count;
+     }
++    /* Setting a value replaces a running animation. */
++    if (entry->binding && !entry->evaluating)
++    {
++        IExpressionAnimation_Release( entry->binding );
++        entry->binding = NULL;
++    }
+     entry->type = type;
+     memcpy( &entry->value, value, size );
++    if (ui_scroll_trace_enabled() && type != PROPERTY_VALUE_COLOR)
++    {
++        const FLOAT *f = (const FLOAT *)&entry->value;
++
++        ui_scroll_trace( "set props=%p %s=%.2f,%.2f,%.2f tipo=%u\n", impl, debugstr_hstring( name ), f[0],
++                size >= 2 * sizeof(*f) ? f[1] : 0.0f, size >= 3 * sizeof(*f) ? f[2] : 0.0f, type );
++    }
+     return S_OK;
+ }
+ 
++static UINT property_value_count( enum property_value_type type )
++{
++    switch (type)
++    {
++    case PROPERTY_VALUE_SCALAR: return 1;
++    case PROPERTY_VALUE_VECTOR2: return 2;
++    case PROPERTY_VALUE_VECTOR3: return 3;
++    case PROPERTY_VALUE_VECTOR4:
++    case PROPERTY_VALUE_QUATERNION: return 4;
++    case PROPERTY_VALUE_MATRIX3X2: return 6;
++    case PROPERTY_VALUE_MATRIX4X4: return 16;
++    default: return 0;
++    }
++}
++
++static BOOL property_value_type_from_count( UINT count, enum property_value_type *type )
++{
++    switch (count)
++    {
++    case 1: *type = PROPERTY_VALUE_SCALAR; return TRUE;
++    case 2: *type = PROPERTY_VALUE_VECTOR2; return TRUE;
++    case 3: *type = PROPERTY_VALUE_VECTOR3; return TRUE;
++    case 4: *type = PROPERTY_VALUE_VECTOR4; return TRUE;
++    case 6: *type = PROPERTY_VALUE_MATRIX3X2; return TRUE;
++    case 16: *type = PROPERTY_VALUE_MATRIX4X4; return TRUE;
++    default: return FALSE;
++    }
++}
++
++/* Bring an animated property up to date before it is read. */
++static void composition_property_set_update( struct composition_property_set *impl, struct property_value *entry )
++{
++    struct expression_value current, value;
++    IExpressionAnimation *binding = entry->binding;
++    UINT index = entry - impl->values;
++
++    if (!binding || entry->evaluating) return;
++    entry->evaluating = TRUE;
++    IExpressionAnimation_AddRef( binding );
++    current.count = property_value_count( entry->type );
++    memcpy( current.f, &entry->value, current.count * sizeof(FLOAT) );
++    if (SUCCEEDED(expression_animation_evaluate( binding, &impl->ICompositionObject_iface, &current, &value )) &&
++            value.count == current.count)
++        memcpy( &impl->values[index].value, value.f, value.count * sizeof(FLOAT) );
++    impl->values[index].evaluating = FALSE;
++    IExpressionAnimation_Release( binding );
++}
++
+ static HRESULT composition_property_set_try_get( struct composition_property_set *impl, HSTRING name,
+         enum property_value_type type, void *value, SIZE_T size, enum CompositionGetValueStatus *result )
+ {
+@@ -3957,6 +4193,11 @@
+         *result = CompositionGetValueStatus_TypeMismatch;
+         return S_OK;
+     }
++    if (entry->binding)
++    {
++        composition_property_set_update( impl, entry );
++        entry = composition_property_set_find( impl, name );
++    }
+     memcpy( value, &entry->value, size );
+     *result = CompositionGetValueStatus_Succeeded;
+     return S_OK;
+@@ -4084,14 +4325,53 @@
+ static HRESULT WINAPI property_set_composition_object_StartAnimation( ICompositionObject *iface,
+         HSTRING name, ICompositionAnimation *animation )
+ {
++    struct composition_property_set *impl = property_set_from_ICompositionObject( iface );
++    struct expression_value current = {0}, value = {0};
++    IExpressionAnimation *binding = NULL;
++    enum property_value_type type;
++    struct property_value *entry;
++    HRESULT hr;
++
+     TRACE( "iface %p, name %s, animation %p.\n", iface, debugstr_hstring( name ), animation );
++    ui_scroll_trace_animation( "props", impl, name, animation );
++    if (!name || !animation) return S_OK;
++    if ((entry = composition_property_set_find( impl, name )))
++    {
++        current.count = property_value_count( entry->type );
++        memcpy( current.f, &entry->value, current.count * sizeof(FLOAT) );
++    }
++    hr = composition_object_bind_animation( animation, iface, &current, &binding, &value );
++    if (SUCCEEDED(hr) && property_value_type_from_count( value.count, &type ))
++    {
++        if (current.count == value.count) type = composition_property_set_find( impl, name )->type;
++        hr = composition_property_set_insert( impl, name, type, value.f, value.count * sizeof(FLOAT) );
++    }
++    if (binding)
++    {
++        if ((entry = composition_property_set_find( impl, name )))
++        {
++            if (entry->binding) IExpressionAnimation_Release( entry->binding );
++            entry->binding = binding;
++        }
++        else IExpressionAnimation_Release( binding );
++    }
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI property_set_composition_object_StopAnimation( ICompositionObject *iface,
+         HSTRING name )
+ {
++    struct composition_property_set *impl = property_set_from_ICompositionObject( iface );
++    struct property_value *entry;
++
+     TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    if (name && (entry = composition_property_set_find( impl, name )) && entry->binding)
++    {
++        composition_property_set_update( impl, entry );
++        entry = composition_property_set_find( impl, name );
++        IExpressionAnimation_Release( entry->binding );
++        entry->binding = NULL;
++    }
+     return S_OK;
+ }
+ 
+@@ -4133,11 +4413,19 @@
+     ICompositionObject *object;
+ };
+ 
++struct expression_animation_parameter
++{
++    struct list entry;
++    HSTRING key;
++    struct expression_value value;
++};
++
+ struct expression_animation
+ {
+     IExpressionAnimation IExpressionAnimation_iface;
+     ICompositionAnimation ICompositionAnimation_iface;
+     struct list references;
++    struct list parameters;
+     HSTRING expression;
+     LONG ref;
+ };
+@@ -4164,6 +4452,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -4175,6 +4464,60 @@
+     return InterlockedIncrement( &impl->ref );
+ }
+ 
++static struct expression_animation_parameter *expression_animation_find_parameter(
++        struct expression_animation *impl, const WCHAR *name, UINT length )
++{
++    struct expression_animation_parameter *parameter;
++    const WCHAR *stored;
++    UINT stored_length;
++
++    LIST_FOR_EACH_ENTRY( parameter, &impl->parameters, struct expression_animation_parameter, entry )
++    {
++        stored = WindowsGetStringRawBuffer( parameter->key, &stored_length );
++        if (stored_length == length && !wcsncmp( stored, name, length )) return parameter;
++    }
++    return NULL;
++}
++
++static HRESULT expression_animation_set_parameter( struct expression_animation *impl, HSTRING key,
++        const void *value, UINT count )
++{
++    struct expression_animation_parameter *parameter;
++    const WCHAR *name;
++    UINT length;
++    HRESULT hr;
++
++    if (!key) return E_INVALIDARG;
++    name = WindowsGetStringRawBuffer( key, &length );
++    if (!(parameter = expression_animation_find_parameter( impl, name, length )))
++    {
++        if (!(parameter = calloc( 1, sizeof(*parameter) ))) return E_OUTOFMEMORY;
++        if (FAILED(hr = WindowsDuplicateString( key, &parameter->key )))
++        {
++            free( parameter );
++            return hr;
++        }
++        list_add_tail( &impl->parameters, &parameter->entry );
++    }
++    parameter->value.count = count;
++    memcpy( parameter->value.f, value, count * sizeof(FLOAT) );
++    return S_OK;
++}
++
++/* Remove one parameter, or all of them when name is NULL. */
++static void expression_animation_clear_parameters( struct expression_animation *impl, const WCHAR *name )
++{
++    struct expression_animation_parameter *parameter, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( parameter, next, &impl->parameters, struct expression_animation_parameter, entry )
++    {
++        if (name && wcscmp( name, WindowsGetStringRawBuffer( parameter->key, NULL ) )) continue;
++        list_remove( &parameter->entry );
++        WindowsDeleteString( parameter->key );
++        free( parameter );
++    }
++}
++
+ static ULONG expression_animation_release( struct expression_animation *impl )
+ {
+     struct expression_animation_reference *reference, *next;
+@@ -4189,6 +4532,7 @@
+             WindowsDeleteString( reference->key );
+             free( reference );
+         }
++        expression_animation_clear_parameters( impl, NULL );
+         WindowsDeleteString( impl->expression );
+         free( impl );
+     }
+@@ -4327,6 +4671,7 @@
+     struct expression_animation *impl = impl_from_ICompositionAnimation( iface );
+     struct expression_animation_reference *reference, *next;
+ 
++    expression_animation_clear_parameters( impl, NULL );
+     LIST_FOR_EACH_ENTRY_SAFE( reference, next, &impl->references,
+             struct expression_animation_reference, entry )
+     {
+@@ -4346,6 +4691,7 @@
+ 
+     if (!key) return E_INVALIDARG;
+     name = WindowsGetStringRawBuffer( key, NULL );
++    expression_animation_clear_parameters( impl, name );
+     LIST_FOR_EACH_ENTRY( reference, &impl->references, struct expression_animation_reference, entry )
+     {
+         if (wcscmp( name, WindowsGetStringRawBuffer( reference->key, NULL ) )) continue;
+@@ -4366,14 +4712,23 @@
+         return S_OK; \
+     }
+ 
++#define COMPOSITION_ANIMATION_VALUE_PARAMETER(name, type) \
++    static HRESULT WINAPI composition_animation_Set##name##Parameter( ICompositionAnimation *iface, \
++            HSTRING key, type value ) \
++    { \
++        TRACE( "iface %p, key %s.\n", iface, debugstr_hstring( key ) ); \
++        return expression_animation_set_parameter( impl_from_ICompositionAnimation( iface ), key, \
++                &value, sizeof(value) / sizeof(FLOAT) ); \
++    }
++
+ COMPOSITION_ANIMATION_PARAMETER( Color, struct Color )
+-COMPOSITION_ANIMATION_PARAMETER( Matrix3x2, struct Matrix3x2 )
+-COMPOSITION_ANIMATION_PARAMETER( Matrix4x4, struct Matrix4x4 )
+-COMPOSITION_ANIMATION_PARAMETER( Quaternion, struct Quaternion )
+-COMPOSITION_ANIMATION_PARAMETER( Scalar, FLOAT )
+-COMPOSITION_ANIMATION_PARAMETER( Vector2, struct Vector2 )
+-COMPOSITION_ANIMATION_PARAMETER( Vector3, struct Vector3 )
+-COMPOSITION_ANIMATION_PARAMETER( Vector4, struct Vector4 )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Matrix3x2, struct Matrix3x2 )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Matrix4x4, struct Matrix4x4 )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Quaternion, struct Quaternion )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Scalar, FLOAT )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Vector2, struct Vector2 )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Vector3, struct Vector3 )
++COMPOSITION_ANIMATION_VALUE_PARAMETER( Vector4, struct Vector4 )
+ 
+ static HRESULT WINAPI composition_animation_SetReferenceParameter( ICompositionAnimation *iface,
+         HSTRING key, ICompositionObject *object )
+@@ -4439,6 +4794,7 @@
+     impl->IExpressionAnimation_iface.lpVtbl = &expression_animation_vtbl;
+     impl->ICompositionAnimation_iface.lpVtbl = &composition_animation_vtbl;
+     list_init( &impl->references );
++    list_init( &impl->parameters );
+     impl->ref = 1;
+     if (expression && FAILED(hr = WindowsDuplicateString( expression, &impl->expression )))
+     {
+@@ -4453,6 +4809,7 @@
+ {
+     struct expression_animation *impl;
+     struct expression_animation_reference *reference;
++    struct expression_animation_parameter *parameter;
+     ICompositionAnimation *copy;
+     HRESULT hr;
+ 
+@@ -4469,6 +4826,16 @@
+             return hr;
+         }
+     }
++    LIST_FOR_EACH_ENTRY( parameter, &impl->parameters, struct expression_animation_parameter, entry )
++    {
++        if (FAILED(hr = expression_animation_set_parameter( impl_from_IExpressionAnimation( *result ),
++                parameter->key, parameter->value.f, parameter->value.count )))
++        {
++            IExpressionAnimation_Release( *result );
++            *result = NULL;
++            return hr;
++        }
++    }
+     return S_OK;
+ }
+ 
+@@ -4828,9 +5195,18 @@
+ 
+     if (animation->lpVtbl != &expression_animation_vtbl) return E_NOINTERFACE;
+     cursor = WindowsGetStringRawBuffer( impl_from_IExpressionAnimation( animation )->expression, NULL );
+-    if (FAILED(hr = expression_scalar( impl_from_IExpressionAnimation( animation ), target, &cursor, &result ))) return hr;
+-    expression_skip_space( &cursor );
+-    if (*cursor) return E_INVALIDARG;
++    if (SUCCEEDED(hr = expression_scalar( impl_from_IExpressionAnimation( animation ), target, &cursor, &result )))
++    {
++        expression_skip_space( &cursor );
++        if (*cursor) hr = E_INVALIDARG;
++    }
++    if (FAILED(hr))
++    {
++        struct expression_value extended;
++
++        if (FAILED(expression_animation_evaluate( animation, target, NULL, &extended )) || extended.count != 1) return hr;
++        result = extended.f[0];
++    }
+     *value = result;
+     return S_OK;
+ }
+@@ -4840,36 +5216,6 @@
+     return expression_animation_evaluate_scalar( animation, NULL, value );
+ }
+ 
+-static HRESULT expression_animation_get_vector( IExpressionAnimation *animation, struct Vector3 *value )
+-{
+-    struct expression_animation *impl;
+-    const WCHAR *cursor;
+-    struct Vector3 result;
+-    HRESULT hr;
+-
+-    if (animation->lpVtbl != &expression_animation_vtbl) return E_NOINTERFACE;
+-    impl = impl_from_IExpressionAnimation( animation );
+-    cursor = WindowsGetStringRawBuffer( impl->expression, NULL );
+-    expression_skip_space( &cursor );
+-    if (wcsncmp( cursor, L"Vector3", 7 )) return E_NOTIMPL;
+-    cursor += 7;
+-    expression_skip_space( &cursor );
+-    if (*cursor++ != '(') return E_NOTIMPL;
+-    if (FAILED(hr = expression_scalar( impl, NULL, &cursor, &result.X ))) return hr;
+-    expression_skip_space( &cursor );
+-    if (*cursor++ != ',') return E_NOTIMPL;
+-    if (FAILED(hr = expression_scalar( impl, NULL, &cursor, &result.Y ))) return hr;
+-    expression_skip_space( &cursor );
+-    if (*cursor++ != ',') return E_NOTIMPL;
+-    if (FAILED(hr = expression_scalar( impl, NULL, &cursor, &result.Z ))) return hr;
+-    expression_skip_space( &cursor );
+-    if (*cursor++ != ')') return E_NOTIMPL;
+-    expression_skip_space( &cursor );
+-    if (*cursor) return E_NOTIMPL;
+-    *value = result;
+-    return S_OK;
+-}
+-
+ static HRESULT expression_object_vector( ICompositionObject *object,
+         const WCHAR *property, UINT length, struct Vector3 *value )
+ {
+@@ -4989,6 +5335,578 @@
+     return S_OK;
+ }
+ 
++/* Evaluator for expressions on vectors and matrices, with parameters. The scalar evaluator above handles the
++ * simple cases; this one is used for everything it doesn't understand. */
++struct value_parser
++{
++    struct expression_animation *animation;
++    ICompositionObject *target;
++    const struct expression_value *current;
++    const WCHAR *cursor;
++    UINT depth;
++};
++
++static HRESULT value_parse( struct value_parser *parser, UINT precedence, BOOL evaluate, struct expression_value *value );
++
++static BOOL value_name_equal( const WCHAR *name, UINT length, const WCHAR *other )
++{
++    return length == wcslen( other ) && !wcsnicmp( name, other, length );
++}
++
++static BOOL value_isfinite( const struct expression_value *value )
++{
++    UINT i;
++
++    for (i = 0; i < value->count; ++i) if (!isfinite( value->f[i] )) return FALSE;
++    return value->count != 0;
++}
++
++/* .X, .XY, ._11 */
++static HRESULT value_select( struct expression_value *value, const WCHAR *name, UINT length )
++{
++    static const WCHAR letters[] = {'x','y','z','w'};
++    struct expression_value result = {0};
++    UINT i, j, columns;
++
++    if (length == 3 && name[0] == '_' && (value->count == 6 || value->count == 16))
++    {
++        columns = value->count == 6 ? 2 : 4;
++        i = name[1] - '1';
++        j = name[2] - '1';
++        if (j >= columns || i * columns + j >= value->count) return E_INVALIDARG;
++        value->f[0] = value->f[i * columns + j];
++        value->count = 1;
++        return S_OK;
++    }
++    if (!length || length > 4 || value->count < 2 || value->count > 4) return E_NOTIMPL;
++    for (i = 0; i < length; ++i)
++    {
++        for (j = 0; j < ARRAY_SIZE(letters); ++j) if (towlower( name[i] ) == letters[j]) break;
++        if (j >= value->count) return E_NOTIMPL;
++        result.f[i] = value->f[j];
++    }
++    result.count = length;
++    *value = result;
++    return S_OK;
++}
++
++static HRESULT value_from_object_property( ICompositionObject *object, const WCHAR *name, UINT length,
++        struct expression_value *value )
++{
++    struct composition_property_set *set;
++    ICompositionPropertySet *properties;
++    struct property_value *entry;
++    IInteractionTracker *tracker;
++    struct sprite_visual *visual;
++    IVisual *visual_iface;
++    struct Vector3 vector;
++    boolean rounding;
++    HSTRING key;
++    HRESULT hr;
++    UINT i;
++
++    if (SUCCEEDED(ICompositionObject_QueryInterface( object, &IID_IInteractionTracker, (void **)&tracker )))
++    {
++        hr = E_NOTIMPL;
++        value->count = 3;
++        if (value_name_equal( name, length, L"Position" )) hr = IInteractionTracker_get_Position( tracker, &vector );
++        else if (value_name_equal( name, length, L"MinPosition" )) hr = IInteractionTracker_get_MinPosition( tracker, &vector );
++        else if (value_name_equal( name, length, L"MaxPosition" )) hr = IInteractionTracker_get_MaxPosition( tracker, &vector );
++        else if (value_name_equal( name, length, L"NaturalRestingPosition" ))
++            hr = IInteractionTracker_get_NaturalRestingPosition( tracker, &vector );
++        else if (value_name_equal( name, length, L"PositionVelocityInPixelsPerSecond" ))
++            hr = IInteractionTracker_get_PositionVelocityInPixelsPerSecond( tracker, &vector );
++        if (SUCCEEDED(hr)) memcpy( value->f, &vector, sizeof(vector) );
++        else if (hr == E_NOTIMPL)
++        {
++            value->count = 1;
++            if (value_name_equal( name, length, L"Scale" )) hr = IInteractionTracker_get_Scale( tracker, value->f );
++            else if (value_name_equal( name, length, L"MinScale" )) hr = IInteractionTracker_get_MinScale( tracker, value->f );
++            else if (value_name_equal( name, length, L"MaxScale" )) hr = IInteractionTracker_get_MaxScale( tracker, value->f );
++            else if (value_name_equal( name, length, L"NaturalRestingScale" ))
++                hr = IInteractionTracker_get_NaturalRestingScale( tracker, value->f );
++            else if (value_name_equal( name, length, L"IsPositionRoundingSuggested" ) &&
++                    SUCCEEDED(hr = IInteractionTracker_get_IsPositionRoundingSuggested( tracker, &rounding )))
++                value->f[0] = !!rounding;
++        }
++        IInteractionTracker_Release( tracker );
++        if (hr != E_NOTIMPL) return hr;
++    }
++    if (SUCCEEDED(ICompositionObject_QueryInterface( object, &IID_IVisual, (void **)&visual_iface )))
++    {
++        value->count = 0;
++        if (visual_iface->lpVtbl == &visual_vtbl)
++        {
++            visual = sprite_visual_from_IVisual( visual_iface );
++#define VISUAL_VALUE(property, field) \
++            else if (value_name_equal( name, length, property )) \
++            { \
++                value->count = sizeof(visual->field) / sizeof(FLOAT); \
++                memcpy( value->f, &visual->field, sizeof(visual->field) ); \
++            }
++            if (!length) ;
++            VISUAL_VALUE( L"Offset", offset )
++            VISUAL_VALUE( L"Size", size )
++            VISUAL_VALUE( L"Scale", scale )
++            VISUAL_VALUE( L"CenterPoint", center_point )
++            VISUAL_VALUE( L"AnchorPoint", anchor_point )
++            VISUAL_VALUE( L"Opacity", opacity )
++            VISUAL_VALUE( L"TransformMatrix", transform_matrix )
++#undef VISUAL_VALUE
++        }
++        IVisual_Release( visual_iface );
++        if (value->count) return S_OK;
++    }
++    if (FAILED(hr = ICompositionObject_get_Properties( object, &properties ))) return hr;
++    if (!properties) return E_NOTIMPL;
++    hr = E_NOTIMPL;
++    if (properties->lpVtbl == &composition_property_set_vtbl && SUCCEEDED(WindowsCreateString( name, length, &key )))
++    {
++        set = impl_from_ICompositionPropertySet( properties );
++        if ((entry = composition_property_set_find( set, key )))
++        {
++            i = entry - set->values;
++            composition_property_set_update( set, entry );
++            entry = &set->values[i];
++            if ((value->count = property_value_count( entry->type )))
++            {
++                memcpy( value->f, &entry->value, value->count * sizeof(FLOAT) );
++                hr = S_OK;
++            }
++        }
++        WindowsDeleteString( key );
++    }
++    ICompositionPropertySet_Release( properties );
++    return hr;
++}
++
++/* path is the text after the first dot of name.path */
++static HRESULT value_reference( struct value_parser *parser, const WCHAR *name, UINT name_length,
++        const WCHAR *path, UINT length, struct expression_value *value )
++{
++    struct expression_animation_parameter *parameter;
++    struct expression_animation_reference *reference;
++    ICompositionObject *object = NULL;
++    const WCHAR *stored;
++    UINT stored_length, i;
++    HRESULT hr;
++
++    if ((parameter = expression_animation_find_parameter( parser->animation, name, name_length )))
++    {
++        *value = parameter->value;
++        return length ? value_select( value, path, length ) : S_OK;
++    }
++    if (value_name_equal( name, name_length, L"this" ))
++    {
++        for (i = 0; i < length && path[i] != '.'; ++i) ;
++        if (value_name_equal( path, i, L"StartingValue" ) || value_name_equal( path, i, L"CurrentValue" ) ||
++                value_name_equal( path, i, L"FinalValue" ))
++        {
++            if (!parser->current || !parser->current->count) return E_NOTIMPL;
++            *value = *parser->current;
++            return i == length ? S_OK : value_select( value, path + i + 1, length - i - 1 );
++        }
++        if (!value_name_equal( path, i, L"target" ) || i == length) return E_NOTIMPL;
++        object = parser->target;
++        path += i + 1;
++        length -= i + 1;
++    }
++    else LIST_FOR_EACH_ENTRY( reference, &parser->animation->references, struct expression_animation_reference, entry )
++    {
++        stored = WindowsGetStringRawBuffer( reference->key, &stored_length );
++        if (stored_length != name_length || wcsncmp( stored, name, name_length )) continue;
++        object = reference->object;
++        break;
++    }
++    if (!object || !length) return E_NOTIMPL;
++    /* A property name can contain dots. */
++    if ((hr = value_from_object_property( object, path, length, value )) != E_NOTIMPL) return hr;
++    for (i = length - 1; i && path[i] != '.'; --i) ;
++    if (!i) return E_NOTIMPL;
++    if (FAILED(hr = value_from_object_property( object, path, i, value ))) return hr;
++    return value_select( value, path + i + 1, length - i - 1 );
++}
++
++static void value_identity( struct expression_value *value, UINT count )
++{
++    UINT columns = count == 6 ? 2 : 4, i;
++
++    memset( value, 0, sizeof(*value) );
++    value->count = count;
++    for (i = 0; i < columns; ++i) value->f[i * columns + i] = 1.0f;
++}
++
++static HRESULT value_call( const WCHAR *name, UINT length, const struct expression_value *args, UINT count,
++        struct expression_value *value )
++{
++    const struct expression_value *a = &args[0], *b = &args[1], *c = &args[2];
++    UINT i, total = 0, size;
++    FLOAT sum = 0.0f;
++
++    if (!count) return E_INVALIDARG;
++    memset( value, 0, sizeof(*value) );
++    size = value_name_equal( name, length, L"Vector2" ) ? 2 : value_name_equal( name, length, L"Vector3" ) ? 3 :
++            value_name_equal( name, length, L"Vector4" ) || value_name_equal( name, length, L"Quaternion" ) ? 4 :
++            value_name_equal( name, length, L"Matrix3x2" ) ? 6 : value_name_equal( name, length, L"Matrix4x4" ) ? 16 : 0;
++    if (size)
++    {
++        for (i = 0; i < count; ++i)
++        {
++            if (total + args[i].count > size) return E_INVALIDARG;
++            memcpy( value->f + total, args[i].f, args[i].count * sizeof(FLOAT) );
++            total += args[i].count;
++        }
++        value->count = size;
++        return total == size ? S_OK : E_INVALIDARG;
++    }
++    if (count == 1 && (value_name_equal( name, length, L"Matrix4x4.CreateTranslation" ) ||
++            value_name_equal( name, length, L"Matrix4x4.CreateFromTranslation" )) && a->count == 3)
++    {
++        value_identity( value, 16 );
++        memcpy( value->f + 12, a->f, 3 * sizeof(FLOAT) );
++        return S_OK;
++    }
++    if (count == 1 && (value_name_equal( name, length, L"Matrix4x4.CreateScale" ) ||
++            value_name_equal( name, length, L"Matrix4x4.CreateFromScale" )) && (a->count == 3 || a->count == 1))
++    {
++        value_identity( value, 16 );
++        for (i = 0; i < 3; ++i) value->f[i * 5] = a->f[a->count == 3 ? i : 0];
++        return S_OK;
++    }
++    if (count == 1 && (value_name_equal( name, length, L"Matrix3x2.CreateTranslation" ) ||
++            value_name_equal( name, length, L"Matrix3x2.CreateFromTranslation" )) && a->count == 2)
++    {
++        value_identity( value, 6 );
++        memcpy( value->f + 4, a->f, 2 * sizeof(FLOAT) );
++        return S_OK;
++    }
++    if (count == 1 && (value_name_equal( name, length, L"Matrix3x2.CreateScale" ) ||
++            value_name_equal( name, length, L"Matrix3x2.CreateFromScale" )) && (a->count == 2 || a->count == 1))
++    {
++        value_identity( value, 6 );
++        value->f[0] = a->f[0];
++        value->f[3] = a->f[a->count == 2 ? 1 : 0];
++        return S_OK;
++    }
++    if (count >= 2 && b->count != a->count && b->count != 1) return E_INVALIDARG;
++    if (count >= 3 && c->count != a->count && c->count != 1) return E_INVALIDARG;
++#define B(i) b->f[b->count == 1 ? 0 : (i)]
++#define C(i) c->f[c->count == 1 ? 0 : (i)]
++#define VALUE_FUNCTION(text, arguments, expression) \
++    if (count == arguments && value_name_equal( name, length, text )) \
++    { \
++        value->count = a->count; \
++        for (i = 0; i < a->count; ++i) value->f[i] = expression; \
++        return S_OK; \
++    }
++    VALUE_FUNCTION( L"Abs", 1, fabsf( a->f[i] ) )
++    VALUE_FUNCTION( L"Ceil", 1, ceilf( a->f[i] ) )
++    VALUE_FUNCTION( L"Floor", 1, floorf( a->f[i] ) )
++    VALUE_FUNCTION( L"Round", 1, roundf( a->f[i] ) )
++    VALUE_FUNCTION( L"Square", 1, a->f[i] * a->f[i] )
++    VALUE_FUNCTION( L"Sqrt", 1, sqrtf( a->f[i] ) )
++    VALUE_FUNCTION( L"Sin", 1, sinf( a->f[i] ) )
++    VALUE_FUNCTION( L"Cos", 1, cosf( a->f[i] ) )
++    VALUE_FUNCTION( L"Tan", 1, tanf( a->f[i] ) )
++    VALUE_FUNCTION( L"Asin", 1, asinf( a->f[i] ) )
++    VALUE_FUNCTION( L"Acos", 1, acosf( a->f[i] ) )
++    VALUE_FUNCTION( L"Atan", 1, atanf( a->f[i] ) )
++    VALUE_FUNCTION( L"Ln", 1, logf( a->f[i] ) )
++    VALUE_FUNCTION( L"Log10", 1, log10f( a->f[i] ) )
++    VALUE_FUNCTION( L"ToRadians", 1, a->f[i] * 3.14159265f / 180.0f )
++    VALUE_FUNCTION( L"ToDegrees", 1, a->f[i] * 180.0f / 3.14159265f )
++    VALUE_FUNCTION( L"Min", 2, fminf( a->f[i], B(i) ) )
++    VALUE_FUNCTION( L"Max", 2, fmaxf( a->f[i], B(i) ) )
++    VALUE_FUNCTION( L"Mod", 2, fmodf( a->f[i], B(i) ) )
++    VALUE_FUNCTION( L"Pow", 2, powf( a->f[i], B(i) ) )
++    VALUE_FUNCTION( L"Scale", 2, a->f[i] * B(i) )
++    VALUE_FUNCTION( L"Clamp", 3, fminf( fmaxf( a->f[i], B(i) ), C(i) ) )
++    VALUE_FUNCTION( L"Lerp", 3, a->f[i] + (B(i) - a->f[i]) * C(i) )
++#undef VALUE_FUNCTION
++    value->count = 1;
++    if (count == 1 && (value_name_equal( name, length, L"Length" ) || value_name_equal( name, length, L"LengthSquared" ) ||
++            value_name_equal( name, length, L"Normalize" )))
++    {
++        for (i = 0; i < a->count; ++i) sum += a->f[i] * a->f[i];
++        value->f[0] = length == 13 ? sum : sqrtf( sum );
++        if (!value_name_equal( name, length, L"Normalize" )) return S_OK;
++        if (!sum) return E_INVALIDARG;
++        value->count = a->count;
++        for (i = 0; i < a->count; ++i) value->f[i] = a->f[i] / sqrtf( sum );
++        return S_OK;
++    }
++    if (count == 2 && (value_name_equal( name, length, L"Distance" ) || value_name_equal( name, length, L"DistanceSquared" )))
++    {
++        for (i = 0; i < a->count; ++i) sum += (a->f[i] - B(i)) * (a->f[i] - B(i));
++        value->f[0] = length == 15 ? sum : sqrtf( sum );
++        return S_OK;
++    }
++#undef B
++#undef C
++    return E_NOTIMPL;
++}
++
++static HRESULT value_primary( struct value_parser *parser, BOOL evaluate, struct expression_value *value )
++{
++    struct expression_value *args = NULL;
++    const WCHAR *name, *end_name;
++    UINT length, count = 0, i;
++    WCHAR *end;
++    HRESULT hr = S_OK;
++
++    memset( value, 0, sizeof(*value) );
++    value->count = 1;
++    expression_skip_space( &parser->cursor );
++    if (++parser->depth > 48) { --parser->depth; return E_INVALIDARG; }
++    if (*parser->cursor == '+' || *parser->cursor == '-' || *parser->cursor == '!')
++    {
++        WCHAR op = *parser->cursor++;
++
++        hr = value_primary( parser, evaluate, value );
++        for (i = 0; SUCCEEDED(hr) && i < value->count; ++i)
++        {
++            if (op == '-') value->f[i] = -value->f[i];
++            else if (op == '!') value->f[i] = !value->f[i];
++        }
++        --parser->depth;
++        return hr;
++    }
++    if (*parser->cursor == '(')
++    {
++        ++parser->cursor;
++        if (SUCCEEDED(hr = value_parse( parser, 0, evaluate, value )))
++        {
++            expression_skip_space( &parser->cursor );
++            if (*parser->cursor != ')') hr = E_INVALIDARG;
++            else ++parser->cursor;
++        }
++    }
++    else if ((*parser->cursor >= '0' && *parser->cursor <= '9') || *parser->cursor == '.')
++    {
++        value->f[0] = wcstod( parser->cursor, &end );
++        if (end == parser->cursor) hr = E_INVALIDARG;
++        else parser->cursor = end;
++        if (*parser->cursor == 'f' || *parser->cursor == 'F') ++parser->cursor;
++    }
++    else
++    {
++        name = parser->cursor;
++        while (expression_identifier_char( *parser->cursor ) ||
++                (*parser->cursor == '.' && parser->cursor != name)) ++parser->cursor;
++        end_name = parser->cursor;
++        length = end_name - name;
++        expression_skip_space( &parser->cursor );
++        if (!length) hr = E_INVALIDARG;
++        else if (*parser->cursor == '(')
++        {
++            ++parser->cursor;
++            if (!(args = calloc( 16, sizeof(*args) ))) hr = E_OUTOFMEMORY;
++            while (SUCCEEDED(hr))
++            {
++                if (count == 16) { hr = E_INVALIDARG; break; }
++                if (FAILED(hr = value_parse( parser, 0, evaluate, &args[count++] ))) break;
++                expression_skip_space( &parser->cursor );
++                if (*parser->cursor != ',') break;
++                ++parser->cursor;
++            }
++            if (SUCCEEDED(hr))
++            {
++                if (*parser->cursor != ')') hr = E_INVALIDARG;
++                else ++parser->cursor;
++            }
++            if (SUCCEEDED(hr) && evaluate) hr = value_call( name, length, args, count, value );
++            free( args );
++        }
++        else if (value_name_equal( name, length, L"true" )) value->f[0] = 1.0f;
++        else if (value_name_equal( name, length, L"false" )) value->f[0] = 0.0f;
++        else if (value_name_equal( name, length, L"Pi" ) &&
++                !expression_animation_find_parameter( parser->animation, name, length )) value->f[0] = 3.14159265f;
++        else if (evaluate)
++        {
++            for (i = 0; i < length && name[i] != '.'; ++i) ;
++            hr = value_reference( parser, name, i, name + i + (i < length), i < length ? length - i - 1 : 0, value );
++        }
++    }
++    /* (expression).X */
++    while (SUCCEEDED(hr) && *parser->cursor == '.')
++    {
++        name = ++parser->cursor;
++        while (expression_identifier_char( *parser->cursor )) ++parser->cursor;
++        if (evaluate) hr = value_select( value, name, parser->cursor - name );
++    }
++    --parser->depth;
++    if (SUCCEEDED(hr) && evaluate && !value_isfinite( value )) hr = E_INVALIDARG;
++    return hr;
++}
++
++static HRESULT value_multiply( const struct expression_value *a, const struct expression_value *b,
++        struct expression_value *value )
++{
++    struct expression_value result = {0};
++    UINT i, j, k;
++
++    if (a->count == 16 && b->count == 16)
++    {
++        for (i = 0; i < 4; ++i) for (j = 0; j < 4; ++j) for (k = 0; k < 4; ++k)
++            result.f[i * 4 + j] += a->f[i * 4 + k] * b->f[k * 4 + j];
++        result.count = 16;
++    }
++    else if (a->count == 6 && b->count == 6)
++    {
++        for (i = 0; i < 3; ++i) for (j = 0; j < 2; ++j)
++            result.f[i * 2 + j] = a->f[i * 2] * b->f[j] + a->f[i * 2 + 1] * b->f[2 + j] + (i == 2 ? b->f[4 + j] : 0.0f);
++        result.count = 6;
++    }
++    else if (a->count == b->count || a->count == 1 || b->count == 1)
++    {
++        result.count = max( a->count, b->count );
++        for (i = 0; i < result.count; ++i)
++            result.f[i] = a->f[a->count == 1 ? 0 : i] * b->f[b->count == 1 ? 0 : i];
++    }
++    else return E_INVALIDARG;
++    *value = result;
++    return S_OK;
++}
++
++static HRESULT value_operate( UINT operator, struct expression_value *left, const struct expression_value *right )
++{
++    BOOL equal = TRUE;
++    UINT i;
++
++    if (operator == 10) return value_multiply( left, right, left );
++    if (operator == 2 || operator == 3)
++    {
++        if (left->count != right->count) return E_INVALIDARG;
++        for (i = 0; i < left->count; ++i) if (left->f[i] != right->f[i]) equal = FALSE;
++        left->count = 1;
++        left->f[0] = operator == 2 ? equal : !equal;
++        return S_OK;
++    }
++    if (operator < 8)
++    {
++        if (left->count != 1 || right->count != 1) return E_INVALIDARG;
++        switch (operator)
++        {
++        case 0: left->f[0] = left->f[0] || right->f[0]; break;
++        case 1: left->f[0] = left->f[0] && right->f[0]; break;
++        case 4: left->f[0] = left->f[0] <= right->f[0]; break;
++        case 5: left->f[0] = left->f[0] >= right->f[0]; break;
++        case 6: left->f[0] = left->f[0] < right->f[0]; break;
++        case 7: left->f[0] = left->f[0] > right->f[0]; break;
++        }
++        return S_OK;
++    }
++    if (left->count != right->count && (operator < 11 || right->count != 1)) return E_INVALIDARG;
++    for (i = 0; i < left->count; ++i)
++    {
++        FLOAT value = right->f[right->count == 1 ? 0 : i];
++
++        if (operator == 8) left->f[i] += value;
++        else if (operator == 9) left->f[i] -= value;
++        else if (!value) return E_INVALIDARG;
++        else left->f[i] = operator == 11 ? left->f[i] / value : fmodf( left->f[i], value );
++    }
++    return S_OK;
++}
++
++static HRESULT value_parse( struct value_parser *parser, UINT precedence, BOOL evaluate, struct expression_value *value )
++{
++    static const struct
++    {
++        const WCHAR *name;
++        UINT precedence;
++    } operators[] =
++    {
++        {L"||", 1}, {L"&&", 2}, {L"==", 3}, {L"!=", 3},
++        {L"<=", 4}, {L">=", 4}, {L"<", 4}, {L">", 4},
++        {L"+", 5}, {L"-", 5}, {L"*", 6}, {L"/", 6}, {L"%", 6},
++    };
++    struct expression_value left, right, first, second;
++    UINT i, length;
++    BOOL active;
++    HRESULT hr;
++
++    if (++parser->depth > 48) { --parser->depth; return E_INVALIDARG; }
++    if (FAILED(hr = value_primary( parser, evaluate, &left ))) goto done;
++    for (;;)
++    {
++        expression_skip_space( &parser->cursor );
++        for (i = 0; i < ARRAY_SIZE(operators); ++i)
++        {
++            length = wcslen( operators[i].name );
++            if (!wcsncmp( parser->cursor, operators[i].name, length )) break;
++        }
++        if (i == ARRAY_SIZE(operators) || operators[i].precedence < precedence) break;
++        parser->cursor += length;
++        active = evaluate && (i == 0 ? !left.f[0] : i == 1 ? !!left.f[0] : TRUE);
++        if (FAILED(hr = value_parse( parser, operators[i].precedence + 1, active, &right ))) goto done;
++        if (!evaluate) continue;
++        if (FAILED(hr = value_operate( i, &left, &right ))) goto done;
++        if (!value_isfinite( &left )) { hr = E_INVALIDARG; goto done; }
++    }
++    if (!precedence && *parser->cursor == '?')
++    {
++        active = evaluate && left.f[0] != 0.0f;
++        ++parser->cursor;
++        if (FAILED(hr = value_parse( parser, 0, active, &first ))) goto done;
++        expression_skip_space( &parser->cursor );
++        if (*parser->cursor != ':') { hr = E_INVALIDARG; goto done; }
++        ++parser->cursor;
++        if (FAILED(hr = value_parse( parser, 0, evaluate && !active, &second ))) goto done;
++        left = active ? first : second;
++    }
++    *value = left;
++    hr = S_OK;
++done:
++    --parser->depth;
++    return hr;
++}
++
++static HRESULT expression_animation_evaluate( IExpressionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, struct expression_value *value )
++{
++    struct value_parser parser = {0};
++    struct expression_value result;
++    HRESULT hr;
++
++    if (animation->lpVtbl != &expression_animation_vtbl) return E_NOINTERFACE;
++    parser.animation = impl_from_IExpressionAnimation( animation );
++    parser.target = target;
++    parser.current = current;
++    parser.cursor = WindowsGetStringRawBuffer( parser.animation->expression, NULL );
++    if (SUCCEEDED(hr = value_parse( &parser, 0, TRUE, &result )))
++    {
++        expression_skip_space( &parser.cursor );
++        if (*parser.cursor) hr = E_INVALIDARG;
++        else *value = result;
++    }
++    if (FAILED(hr) && ui_scroll_trace_enabled())
++        ui_scroll_trace( "falha expr=%s hr=%#lx em=%s\n", debugstr_hstring( parser.animation->expression ), hr,
++                debugstr_w( parser.cursor ) );
++    return hr;
++}
++
++/* Vector expressions of a visual: count is 3 for Offset, Scale and CenterPoint, 2 for Size. */
++static HRESULT expression_animation_get_visual_vector( IExpressionAnimation *animation, ICompositionObject *target,
++        UINT count, FLOAT *vector )
++{
++    struct expression_value current, value;
++    struct Vector3 result;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = expression_animation_get_vector_for_target( animation, target, &result )))
++    {
++        memcpy( vector, &result, count * sizeof(FLOAT) );
++        return S_OK;
++    }
++    current.count = count;
++    memcpy( current.f, vector, count * sizeof(FLOAT) );
++    if (FAILED(hr = expression_animation_evaluate( animation, target, &current, &value ))) return hr;
++    if (value.count < count) return E_INVALIDARG;
++    memcpy( vector, value.f, count * sizeof(FLOAT) );
++    return S_OK;
++}
++
+ static void expression_report_unsupported( IExpressionAnimation *animation, const WCHAR *property, HRESULT hr )
+ {
+     static LONG reported;
+@@ -5128,12 +6046,25 @@
+     FLOAT final_key;
+     FLOAT final_value;
+     struct Vector3 final_vector;
++    /* Parameters, and the expression of the last key frame when it is an expression. */
++    IExpressionAnimation *expression;
++    boolean final_is_expression;
+     boolean has_final_value;
+     boolean is_boolean;
+     boolean is_vector3;
+     LONG ref;
+ };
+ 
++static HRESULT key_frame_animation_get_expression( struct scalar_key_frame_animation *impl,
++        ICompositionAnimation **animation )
++{
++    HRESULT hr;
++
++    if (!impl->expression && FAILED(hr = expression_animation_create( NULL, &impl->expression ))) return hr;
++    *animation = &impl_from_IExpressionAnimation( impl->expression )->ICompositionAnimation_iface;
++    return S_OK;
++}
++
+ static const IScalarKeyFrameAnimationVtbl scalar_key_frame_animation_vtbl;
+ static const IVector3KeyFrameAnimationVtbl vector3_key_frame_animation_vtbl;
+ static const struct boolean_key_frame_animation_vtbl boolean_key_frame_animation_vtbl;
+@@ -5179,7 +6110,7 @@
+         return E_NOINTERFACE;
+     }
+     impl = impl_from_IScalarKeyFrameAnimation( scalar );
+-    if (!impl->has_final_value)
++    if (!impl->has_final_value || impl->final_is_expression)
+         hr = E_BOUNDS;
+     else
+         *value = impl->final_value;
+@@ -5203,7 +6134,7 @@
+         return E_NOINTERFACE;
+     }
+     impl = scalar_animation_from_IBooleanKeyFrameAnimation( boolean_animation );
+-    if (!impl->has_final_value)
++    if (!impl->has_final_value || impl->final_is_expression)
+         hr = E_BOUNDS;
+     else
+         *value = impl->final_value != 0.0f;
+@@ -5297,6 +6228,7 @@
+     {
+         animation2_clear_parameters(&impl->animation2,NULL);
+         WindowsDeleteString(impl->animation2.target);
++        if (impl->expression) IExpressionAnimation_Release( impl->expression );
+         ICompositor_Release( impl->compositor );
+         free( impl );
+     }
+@@ -5393,6 +6325,7 @@
+         impl->final_key = key;
+         impl->final_value = value;
+         impl->has_final_value = TRUE;
++        impl->final_is_expression = FALSE;
+     }
+     ++impl->key_frame_count;
+     return S_OK;
+@@ -5411,6 +6344,7 @@
+         impl->final_key = key;
+         impl->final_value = value;
+         impl->has_final_value = TRUE;
++        impl->final_is_expression = FALSE;
+     }
+     ++impl->key_frame_count;
+     return S_OK;
+@@ -5476,6 +6410,7 @@
+         impl->final_key = key;
+         impl->final_vector = value;
+         impl->has_final_value = TRUE;
++        impl->final_is_expression = FALSE;
+     }
+     return S_OK;
+ }
+@@ -5553,6 +6488,7 @@
+         impl->final_key = key;
+         impl->final_value = value;
+         impl->has_final_value = TRUE;
++        impl->final_is_expression = FALSE;
+     }
+     ++impl->key_frame_count;
+     return S_OK;
+@@ -5635,25 +6571,40 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI key_frame_animation_InsertExpressionKeyFrame(
+-        struct key_frame_animation_iface *iface, FLOAT key, HSTRING expression )
++static HRESULT key_frame_animation_insert_expression( struct scalar_key_frame_animation *impl,
++        FLOAT key, HSTRING expression )
+ {
+-    struct scalar_key_frame_animation *impl = scalar_animation_from_IKeyFrameAnimation( iface );
++    ICompositionAnimation *animation;
++    HRESULT hr;
+ 
+     if (key < 0.0f || key > 1.0f || !expression) return E_INVALIDARG;
++    if (!impl->has_final_value || key >= impl->final_key)
++    {
++        if (FAILED(hr = key_frame_animation_get_expression( impl, &animation ))) return hr;
++        if (FAILED(hr = IExpressionAnimation_put_Expression( impl->expression, expression ))) return hr;
++        impl->final_key = key;
++        impl->final_is_expression = TRUE;
++        impl->has_final_value = TRUE;
++    }
+     ++impl->key_frame_count;
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI key_frame_animation_InsertExpressionKeyFrame(
++        struct key_frame_animation_iface *iface, FLOAT key, HSTRING expression )
++{
++    struct scalar_key_frame_animation *impl = scalar_animation_from_IKeyFrameAnimation( iface );
++
++    return key_frame_animation_insert_expression( impl, key, expression );
++}
++
+ static HRESULT WINAPI key_frame_animation_InsertExpressionKeyFrameWithEasingFunction(
+         struct key_frame_animation_iface *iface, FLOAT key, HSTRING expression,
+         ICompositionEasingFunction *function )
+ {
+     struct scalar_key_frame_animation *impl = scalar_animation_from_IKeyFrameAnimation( iface );
+ 
+-    if (key < 0.0f || key > 1.0f || !expression) return E_INVALIDARG;
+-    ++impl->key_frame_count;
+-    return S_OK;
++    return key_frame_animation_insert_expression( impl, key, expression );
+ }
+ 
+ static const struct key_frame_animation_vtbl key_frame_animation_vtbl =
+@@ -5718,15 +6669,23 @@
+ 
+ static HRESULT WINAPI scalar_composition_animation_ClearAllParameters( ICompositionAnimation *iface )
+ {
+-    animation2_clear_parameters(&scalar_animation_from_ICompositionAnimation(iface)->animation2,NULL);
++    struct scalar_key_frame_animation *impl = scalar_animation_from_ICompositionAnimation( iface );
++
++    animation2_clear_parameters(&impl->animation2,NULL);
++    if (impl->expression) ICompositionAnimation_ClearAllParameters(
++            &impl_from_IExpressionAnimation( impl->expression )->ICompositionAnimation_iface );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI scalar_composition_animation_ClearParameter( ICompositionAnimation *iface,
+         HSTRING key )
+ {
++    struct scalar_key_frame_animation *impl = scalar_animation_from_ICompositionAnimation( iface );
++
+     if (!key) return E_INVALIDARG;
+-    animation2_clear_parameters(&scalar_animation_from_ICompositionAnimation(iface)->animation2,key);
++    animation2_clear_parameters(&impl->animation2,key);
++    if (impl->expression) ICompositionAnimation_ClearParameter(
++            &impl_from_IExpressionAnimation( impl->expression )->ICompositionAnimation_iface, key );
+     return S_OK;
+ }
+ 
+@@ -5734,7 +6693,12 @@
+     static HRESULT WINAPI scalar_composition_animation_Set##name##Parameter( \
+             ICompositionAnimation *iface, HSTRING key, type value ) \
+     { \
+-        return key ? S_OK : E_INVALIDARG; \
++        ICompositionAnimation *animation; \
++        HRESULT hr; \
++        if (!key) return E_INVALIDARG; \
++        if (FAILED(hr = key_frame_animation_get_expression( \
++                scalar_animation_from_ICompositionAnimation( iface ), &animation ))) return hr; \
++        return ICompositionAnimation_Set##name##Parameter( animation, key, value ); \
+     }
+ 
+ SCALAR_COMPOSITION_ANIMATION_PARAMETER( Color, struct Color )
+@@ -5749,7 +6713,13 @@
+ static HRESULT WINAPI scalar_composition_animation_SetReferenceParameter( ICompositionAnimation *iface,
+         HSTRING key, ICompositionObject *object )
+ {
+-    return key && object ? S_OK : E_INVALIDARG;
++    ICompositionAnimation *animation;
++    HRESULT hr;
++
++    if (!key || !object) return E_INVALIDARG;
++    if (FAILED(hr = key_frame_animation_get_expression( scalar_animation_from_ICompositionAnimation( iface ),
++            &animation ))) return hr;
++    return ICompositionAnimation_SetReferenceParameter( animation, key, object );
+ }
+ 
+ static const ICompositionAnimationVtbl scalar_composition_animation_vtbl =
+@@ -5773,6 +6743,109 @@
+     scalar_composition_animation_SetVector4Parameter,
+ };
+ 
++/* The value an animation ends with. An expression is evaluated now. */
++HRESULT composition_animation_get_final_value( ICompositionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, struct expression_value *value )
++{
++    struct scalar_key_frame_animation *impl;
++
++    if (animation->lpVtbl == &composition_animation_vtbl)
++        return expression_animation_evaluate( &impl_from_ICompositionAnimation( animation )->IExpressionAnimation_iface,
++                target, current, value );
++    if (animation->lpVtbl != &scalar_composition_animation_vtbl) return E_NOINTERFACE;
++    impl = scalar_animation_from_ICompositionAnimation( animation );
++    if (!impl->has_final_value) return E_BOUNDS;
++    if (impl->final_is_expression) return expression_animation_evaluate( impl->expression, target, current, value );
++    value->count = impl->is_vector3 ? 3 : 1;
++    if (impl->is_vector3) memcpy( value->f, &impl->final_vector, sizeof(impl->final_vector) );
++    else value->f[0] = impl->final_value;
++    return S_OK;
++}
++
++/* Start an animation on a property: an expression replaces *binding and is evaluated every time the property is
++ * needed, a key frame animation jumps to its end. */
++static HRESULT composition_object_bind_animation( ICompositionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, IExpressionAnimation **binding, struct expression_value *value )
++{
++    IExpressionAnimation *copy = NULL;
++    HRESULT hr;
++
++    if (animation->lpVtbl == &composition_animation_vtbl && FAILED(hr = expression_animation_clone(
++            &impl_from_ICompositionAnimation( animation )->IExpressionAnimation_iface, &copy ))) return hr;
++    if (*binding) IExpressionAnimation_Release( *binding );
++    *binding = copy;
++    return composition_animation_get_final_value( animation, target, current, value );
++}
++
++/* WINE_UI_ROLA=1 prints what moves the layers. */
++BOOL ui_scroll_trace_enabled(void)
++{
++    static LONG state;
++
++    if (!state) InterlockedCompareExchange( &state, GetEnvironmentVariableA( "WINE_UI_ROLA", NULL, 0 ) ? 1 : 2, 0 );
++    return state == 1;
++}
++
++void ui_scroll_trace( const char *format, ... )
++{
++    char buffer[900];
++    va_list args;
++
++    if (!ui_scroll_trace_enabled()) return;
++    va_start( args, format );
++    vsnprintf( buffer, sizeof(buffer), format, args );
++    va_end( args );
++    buffer[sizeof(buffer) - 1] = 0;
++    wine_dbg_printf( "rola:%04lx:%s", GetCurrentThreadId(), buffer );
++}
++
++void ui_scroll_trace_missing( const char *function, REFIID iid )
++{
++    ui_scroll_trace( "falta interface %s em %s\n", debugstr_guid( iid ), function );
++}
++
++static void ui_scroll_trace_parameters( struct expression_animation *impl )
++{
++    struct expression_animation_reference *reference;
++    struct expression_animation_parameter *parameter;
++
++    LIST_FOR_EACH_ENTRY( reference, &impl->references, struct expression_animation_reference, entry )
++        ui_scroll_trace( "  ref %s=%p\n", debugstr_hstring( reference->key ), reference->object );
++    LIST_FOR_EACH_ENTRY( parameter, &impl->parameters, struct expression_animation_parameter, entry )
++        ui_scroll_trace( "  par %s=%.2f,%.2f,%.2f (%u)\n", debugstr_hstring( parameter->key ), parameter->value.f[0],
++                parameter->value.f[1], parameter->value.f[2], parameter->value.count );
++}
++
++void ui_scroll_trace_animation( const char *object, const void *ptr, HSTRING name, ICompositionAnimation *animation )
++{
++    struct scalar_key_frame_animation *key_frame;
++    struct expression_animation *expression;
++
++    if (!ui_scroll_trace_enabled() || !animation) return;
++    if (animation->lpVtbl == &composition_animation_vtbl)
++    {
++        expression = impl_from_ICompositionAnimation( animation );
++        ui_scroll_trace( "anim %s=%p %s expr=%s\n", object, ptr, debugstr_hstring( name ),
++                debugstr_hstring( expression->expression ) );
++        ui_scroll_trace_parameters( expression );
++    }
++    else if (animation->lpVtbl == &scalar_composition_animation_vtbl)
++    {
++        key_frame = scalar_animation_from_ICompositionAnimation( animation );
++        if (key_frame->final_is_expression)
++        {
++            expression = impl_from_IExpressionAnimation( key_frame->expression );
++            ui_scroll_trace( "anim %s=%p %s quadros=%d final=%s\n", object, ptr, debugstr_hstring( name ),
++                    key_frame->key_frame_count, debugstr_hstring( expression->expression ) );
++            ui_scroll_trace_parameters( expression );
++        }
++        else ui_scroll_trace( "anim %s=%p %s quadros=%d final=%.2f|%.2f,%.2f,%.2f ms=%d\n", object, ptr,
++                debugstr_hstring( name ), key_frame->key_frame_count, key_frame->final_value, key_frame->final_vector.X,
++                key_frame->final_vector.Y, key_frame->final_vector.Z, (int)(key_frame->duration.Duration / 10000) );
++    }
++    else ui_scroll_trace( "anim %s=%p %s de outra classe\n", object, ptr, debugstr_hstring( name ) );
++}
++
+ static HRESULT WINAPI scalar_composition_animation_base_QueryInterface(
+         ICompositionAnimationBase *iface, REFIID iid, void **out )
+ {
+@@ -7671,7 +8744,8 @@
+     {
+         if (SUCCEEDED(ICompositionAnimation_QueryInterface(animation,&IID_IExpressionAnimation,(void **)&expression)))
+         {
+-            hr = expression_animation_get_vector(expression,&vector);
++            memset(&vector,0,sizeof(vector));
++            hr = expression_animation_get_visual_vector(expression,NULL,3,&vector.X);
+             IExpressionAnimation_Release(expression);
+             return hr;
+         }
+@@ -11577,6 +12651,8 @@
+ 
+     FIXME( "iface %p, update_rect %s, iid %s, update_object %p, update_offset %p.\n",
+             iface, wine_dbgstr_rect( update_rect ), debugstr_guid( iid ), update_object, update_offset );
++    ui_scroll_trace( "desenha superficie=%p area=%s tamanho=%.0fx%.0f virtual=%d\n", impl, wine_dbgstr_rect( update_rect ),
++            impl->size.Width, impl->size.Height, impl->virtual );
+     if (!update_object || !update_offset) return E_POINTER;
+     *update_object = NULL;
+     if (update_offset) update_offset->x = update_offset->y = 0;
+@@ -12321,58 +13397,69 @@
+     return hr;
+ }
+ 
+-static HRESULT draw_composition_visual( ID2D1DeviceContext *context, IVisual *visual,
+-        FLOAT x, FLOAT y, FLOAT parent_width, FLOAT parent_height, FLOAT opacity, UINT depth )
++/* Where the visual tree being drawn starts. */
++struct visual_draw_root
+ {
+-    struct sprite_visual *impl;
+-    struct visual_collection *children;
+-    IInsetClip *clip = NULL;
+-    D2D1_RECT_F bounds, clip_bounds;
+-    D2D1_MATRIX_3X2_F parent, local, transform;
+-    FLOAT center_x, center_y;
++    IVisual *visual;
++    D2D1_MATRIX_3X2_F base;
+     FLOAT width, height;
+-    UINT i;
+-    HRESULT hr = S_OK;
++};
+ 
+-    if (!visual) return S_OK;
+-    if (depth > 64) return E_INVALIDARG;
+-    impl = sprite_visual_from_IVisual( visual );
+-    if (!impl->visible) return S_OK;
+-    if (impl->scale_expression)
+-        expression_animation_get_vector( impl->scale_expression, &impl->scale );
+-    if (impl->offset_expression)
+-        expression_animation_get_vector( impl->offset_expression, &impl->offset );
+-    if (impl->center_expression)
+-        expression_animation_get_vector( impl->center_expression, &impl->center_point );
+-    if (impl->size_expression)
+-    {
+-        struct Vector3 size_value;
+-        HRESULT size_hr = expression_animation_get_vector_for_target( impl->size_expression,
+-                &impl->ICompositionObject_iface, &size_value );
++static void visual_update_animations( struct sprite_visual *impl )
++{
++    struct Vector3 trace_offset;
++    FLOAT trace_x, trace_y;
++    HRESULT hr;
++    UINT i;
+ 
+-        if (SUCCEEDED(size_hr))
+-        {
+-            impl->size.X = size_value.X;
+-            impl->size.Y = size_value.Y;
+-        }
+-        else expression_report_unsupported( impl->size_expression, L"Size", size_hr );
++    trace_offset = impl->offset;
++    trace_x = impl->transform_matrix.M41;
++    trace_y = impl->transform_matrix.M42;
++    if (impl->scale_expression && FAILED(hr = expression_animation_get_visual_vector( impl->scale_expression,
++            &impl->ICompositionObject_iface, 3, &impl->scale.X )))
++        expression_report_unsupported( impl->scale_expression, L"Scale", hr );
++    if (impl->offset_expression && FAILED(hr = expression_animation_get_visual_vector( impl->offset_expression,
++            &impl->ICompositionObject_iface, 3, &impl->offset.X )))
++        expression_report_unsupported( impl->offset_expression, L"Offset", hr );
++    if (impl->center_expression && FAILED(hr = expression_animation_get_visual_vector( impl->center_expression,
++            &impl->ICompositionObject_iface, 3, &impl->center_point.X )))
++        expression_report_unsupported( impl->center_expression, L"CenterPoint", hr );
++    if (impl->size_expression && FAILED(hr = expression_animation_get_visual_vector( impl->size_expression,
++            &impl->ICompositionObject_iface, 2, &impl->size.X )))
++        expression_report_unsupported( impl->size_expression, L"Size", hr );
++    if (impl->transform_expression)
++    {
++        struct expression_value current = {16}, value;
++
++        memcpy( current.f, &impl->transform_matrix, sizeof(impl->transform_matrix) );
++        if (SUCCEEDED(hr = expression_animation_evaluate( impl->transform_expression,
++                &impl->ICompositionObject_iface, &current, &value )) && value.count == 16)
++            memcpy( &impl->transform_matrix, value.f, sizeof(impl->transform_matrix) );
++        else expression_report_unsupported( impl->transform_expression, L"TransformMatrix", hr );
+     }
+     for (i = 0; i < ARRAY_SIZE(visual_components); ++i)
+         if (impl->component_expressions[i])
+             expression_animation_evaluate_scalar( impl->component_expressions[i], &impl->ICompositionObject_iface,
+                     (FLOAT *)((BYTE *)impl + visual_components[i].offset) );
+-    children = impl_from_IVisualCollection( impl->children );
+-    width = impl->size.X + parent_width * impl->relative_size_adjustment.X;
+-    height = impl->size.Y + parent_height * impl->relative_size_adjustment.Y;
+-    x += impl->offset.X + parent_width * impl->relative_offset_adjustment.X -
+-            impl->anchor_point.X * width;
+-    y += impl->offset.Y + parent_height * impl->relative_offset_adjustment.Y -
+-            impl->anchor_point.Y * height;
+-    opacity *= impl->opacity;
+-    ID2D1DeviceContext_GetTransform( context, &parent );
++    if (ui_scroll_trace_enabled() && (impl->offset.X != trace_offset.X || impl->offset.Y != trace_offset.Y ||
++            impl->transform_matrix.M41 != trace_x || impl->transform_matrix.M42 != trace_y))
++        ui_scroll_trace( "moveu visual=%p offset=%.1f,%.1f matriz=%.1f,%.1f size=%.0fx%.0f\n", impl, impl->offset.X,
++                impl->offset.Y, impl->transform_matrix.M41, impl->transform_matrix.M42, impl->size.X, impl->size.Y );
++}
++
++/* The size of the visual and its transform relative to the parent. */
++static void visual_get_local_transform( const struct sprite_visual *impl, FLOAT parent_width, FLOAT parent_height,
++        FLOAT *width, FLOAT *height, D2D1_MATRIX_3X2_F *local )
++{
++    FLOAT center_x, center_y, x, y;
++
++    *width = impl->size.X + parent_width * impl->relative_size_adjustment.X;
++    *height = impl->size.Y + parent_height * impl->relative_size_adjustment.Y;
++    x = impl->offset.X + parent_width * impl->relative_offset_adjustment.X - impl->anchor_point.X * *width;
++    y = impl->offset.Y + parent_height * impl->relative_offset_adjustment.Y - impl->anchor_point.Y * *height;
+     center_x = impl->center_point.X * (1.0f - impl->scale.X);
+     center_y = impl->center_point.Y * (1.0f - impl->scale.Y);
+-    local = (D2D1_MATRIX_3X2_F){impl->scale.X * impl->transform_matrix.M11,
++    *local = (D2D1_MATRIX_3X2_F){impl->scale.X * impl->transform_matrix.M11,
+             impl->scale.X * impl->transform_matrix.M12,
+             impl->scale.Y * impl->transform_matrix.M21,
+             impl->scale.Y * impl->transform_matrix.M22,
+@@ -12380,12 +13467,68 @@
+                     impl->transform_matrix.M41 + x,
+             center_x * impl->transform_matrix.M12 + center_y * impl->transform_matrix.M22 +
+                     impl->transform_matrix.M42 + y};
+-    transform = (D2D1_MATRIX_3X2_F){local._11 * parent._11 + local._12 * parent._21,
+-            local._11 * parent._12 + local._12 * parent._22,
+-            local._21 * parent._11 + local._22 * parent._21,
+-            local._21 * parent._12 + local._22 * parent._22,
+-            local._31 * parent._11 + local._32 * parent._21 + parent._31,
+-            local._31 * parent._12 + local._32 * parent._22 + parent._32};
++}
++
++static D2D1_MATRIX_3X2_F visual_multiply_transform( const D2D1_MATRIX_3X2_F *local, const D2D1_MATRIX_3X2_F *parent )
++{
++    return (D2D1_MATRIX_3X2_F){local->_11 * parent->_11 + local->_12 * parent->_21,
++            local->_11 * parent->_12 + local->_12 * parent->_22,
++            local->_21 * parent->_11 + local->_22 * parent->_21,
++            local->_21 * parent->_12 + local->_22 * parent->_22,
++            local->_31 * parent->_11 + local->_32 * parent->_21 + parent->_31,
++            local->_31 * parent->_12 + local->_32 * parent->_22 + parent->_32};
++}
++
++/* The size and the accumulated transform of a visual of the tree. Fails if the visual is not in the tree. */
++static BOOL visual_get_world_transform( const struct visual_draw_root *root, struct sprite_visual *impl,
++        UINT depth, FLOAT *width, FLOAT *height, D2D1_MATRIX_3X2_F *world )
++{
++    D2D1_MATRIX_3X2_F parent, transform_parent, local;
++    FLOAT parent_width, parent_height, unused_width, unused_height;
++
++    if (!impl || depth > 64) return FALSE;
++    if (&impl->IVisual_iface == root->visual)
++    {
++        parent = root->base;
++        parent_width = root->width;
++        parent_height = root->height;
++    }
++    else if (!visual_get_world_transform( root, impl->parent, depth + 1, &parent_width, &parent_height, &parent ))
++        return FALSE;
++    if (impl->parent_for_transform && visual_get_world_transform( root,
++            sprite_visual_from_IVisual( impl->parent_for_transform ), depth + 1, &unused_width, &unused_height,
++            &transform_parent )) parent = transform_parent;
++    visual_update_animations( impl );
++    visual_get_local_transform( impl, parent_width, parent_height, width, height, &local );
++    *world = visual_multiply_transform( &local, &parent );
++    return TRUE;
++}
++
++static HRESULT draw_composition_visual( ID2D1DeviceContext *context, const struct visual_draw_root *root,
++        IVisual *visual, FLOAT parent_width, FLOAT parent_height, FLOAT opacity, UINT depth )
++{
++    struct sprite_visual *impl;
++    struct visual_collection *children;
++    IInsetClip *clip = NULL;
++    D2D1_RECT_F bounds, clip_bounds;
++    D2D1_MATRIX_3X2_F parent, transform_parent, local, transform;
++    FLOAT width, height, unused_width, unused_height;
++    UINT i;
++    HRESULT hr = S_OK;
++
++    if (!visual) return S_OK;
++    if (depth > 64) return E_INVALIDARG;
++    impl = sprite_visual_from_IVisual( visual );
++    if (!impl->visible) return S_OK;
++    visual_update_animations( impl );
++    children = impl_from_IVisualCollection( impl->children );
++    opacity *= impl->opacity;
++    ID2D1DeviceContext_GetTransform( context, &parent );
++    visual_get_local_transform( impl, parent_width, parent_height, &width, &height, &local );
++    if (impl->parent_for_transform && visual_get_world_transform( root,
++            sprite_visual_from_IVisual( impl->parent_for_transform ), 0, &unused_width, &unused_height,
++            &transform_parent )) transform = visual_multiply_transform( &local, &transform_parent );
++    else transform = visual_multiply_transform( &local, &parent );
+     ID2D1DeviceContext_SetTransform( context, &transform );
+     bounds = (D2D1_RECT_F){0.0f, 0.0f, width, height};
+ 
+@@ -12393,6 +13536,8 @@
+             &IID_IInsetClip, (void **)&clip )))
+     {
+         struct inset_clip *inset = impl_from_IInsetClip( clip );
++
++        inset_clip_update( inset );
+         clip_bounds = (D2D1_RECT_F){bounds.left + inset->left, bounds.top + inset->top,
+                 bounds.right - inset->right, bounds.bottom - inset->bottom};
+         ID2D1DeviceContext_PushAxisAlignedClip( context, &clip_bounds, D2D1_ANTIALIAS_MODE_ALIASED );
+@@ -12402,7 +13547,7 @@
+         IVisual *source = visual_get_source(impl);
+         if (source)
+         {
+-            hr = draw_composition_visual(context, source, 0.0f, 0.0f, width, height, opacity, depth + 1);
++            hr = draw_composition_visual(context, root, source, width, height, opacity, depth + 1);
+             IVisual_Release(source);
+         }
+     }
+@@ -12432,8 +13577,7 @@
+         }
+     }
+     for (i = 0; SUCCEEDED(hr) && i < children->count; ++i)
+-        hr = draw_composition_visual( context, children->items[i], 0.0f, 0.0f, width, height,
+-                opacity, depth + 1 );
++        hr = draw_composition_visual( context, root, children->items[i], width, height, opacity, depth + 1 );
+     if (clip)
+     {
+         ID2D1DeviceContext_PopAxisAlignedClip( context );
+@@ -12739,6 +13883,7 @@
+ {
+     struct composition_drawing_surface *source;
+     D2D1_BITMAP_PROPERTIES1 properties = {0};
++    struct visual_draw_root root;
+     D2D1_MATRIX_3X2_F identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+     D2D1_COLOR_F transparent = {0.0f, 0.0f, 0.0f, 0.0f};
+     ID3D11Device *d3d_device = NULL;
+@@ -12824,8 +13969,11 @@
+     t0 = ui_perf_now();
+     ID2D1DeviceContext_BeginDraw( target->render_context );
+     ID2D1DeviceContext_Clear( target->render_context, &transparent );
+-    draw = draw_composition_visual( target->render_context, target->root, 0.0f, 0.0f,
+-            width, height, 1.0f, 0 );
++    root.visual = target->root;
++    root.base = identity;
++    root.width = width;
++    root.height = height;
++    draw = draw_composition_visual( target->render_context, &root, target->root, width, height, 1.0f, 0 );
+     stage = "end draw";
+     hr = ID2D1DeviceContext_EndDraw( target->render_context, NULL, NULL );
+     ui_perf_add( UI_PERF_DRAW, t0 );
+@@ -14129,6 +15277,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -14298,6 +15447,7 @@
+     LONGLONG commit_start = ui_perf_now();
+ 
+     FIXME( "iface %p.\n", iface );
++    ui_scroll_trace( "commit\n" );
+     if (parallel && !(done_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) parallel = FALSE;
+     /* Every layer has its own D3D and D2D device, so the layers are independent: render them on
+      * thread pool threads. The layer windows belong to this thread, so while waiting it must keep
+@@ -14680,6 +15830,7 @@
+     struct compositor_commit_handler *entry;
+     static LONG next_token;
+ 
++    ui_scroll_trace( "programa pede aviso de quadro novo\n" );
+     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+     if (!handler || !token) return E_INVALIDARG;
+     if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
+@@ -14878,6 +16029,7 @@
+         return S_OK;
+     }
+     *out = NULL;
++    ui_scroll_trace_missing( __func__, iid );
+     return E_NOINTERFACE;
+ }
+ 
+--- a/dlls/windows.ui/interactions.c
++++ b/dlls/windows.ui/interactions.c
+@@ -49,6 +49,7 @@
+         return S_OK;
+     }
+     *out = NULL;
++    ui_scroll_trace_missing( __func__, iid );
+     return E_NOINTERFACE;
+ }
+ 
+@@ -241,6 +242,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -750,6 +752,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -2041,6 +2044,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -2711,9 +2715,10 @@
+ }
+ 
+ static HRESULT interaction_tracker_update_position( struct interaction_tracker *impl,
+-        struct Vector3 value, BOOL relative, BOOL clamp, INT32 *request_id )
++        struct Vector3 value, BOOL relative, BOOL clamp, BOOL animated, INT32 *request_id )
+ {
+     struct list changed, discarded, released;
++    struct Vector3 requested = value;
+     BOOL was_active, closed;
+     HRESULT hr;
+ 
+@@ -2721,7 +2726,11 @@
+     closed = impl->notifications_closed;
+     LeaveCriticalSection( &impl->animation_cs );
+     if (closed) return RO_E_CLOSED;
+-    if (clamp && FAILED(hr = interaction_tracker_evaluate_bounds( impl ))) return hr;
++    if (clamp && FAILED(hr = interaction_tracker_evaluate_bounds( impl )))
++    {
++        ui_scroll_trace( "tracker=%p limites hr=%#lx\n", impl, hr );
++        return hr;
++    }
+     list_init( &released );
+     list_init( &changed );
+     list_init( &discarded );
+@@ -2751,6 +2760,9 @@
+         value.Y = min( max( value.Y, impl->min_position.Y ), impl->max_position.Y );
+         value.Z = min( max( value.Z, impl->min_position.Z ), impl->max_position.Z );
+     }
++    ui_scroll_trace( "tracker=%p posicao=%.1f,%.1f pedido=%.1f,%.1f rel=%d limita=%d anim=%d min=%.1f,%.1f max=%.1f,%.1f\n",
++            impl, value.X, value.Y, requested.X, requested.Y, relative, clamp, animated,
++            impl->min_position.X, impl->min_position.Y, impl->max_position.X, impl->max_position.Y );
+     if (impl->position.Z != value.Z) interaction_tracker_mark_changed( impl, &changed );
+     impl->position.Z = value.Z;
+     ++impl->animation_revision;
+@@ -2758,7 +2770,7 @@
+     interaction_tracker_update_axis( impl, InteractionBindingAxisModes_PositionX, value.X, &changed );
+     interaction_tracker_update_axis( impl, InteractionBindingAxisModes_PositionY, value.Y, &changed );
+     interaction_tracker_notify_changes( impl, *request_id, FALSE, &changed, &discarded );
+-    if (was_active) interaction_tracker_queue_state( impl, TRACKER_IDLE, *request_id, FALSE, &discarded );
++    if (was_active || animated) interaction_tracker_queue_state( impl, TRACKER_IDLE, *request_id, FALSE, &discarded );
+     LeaveCriticalSection( &tracker_binding_cs );
+     tracker_notifications_free( &discarded );
+     tracker_inertia_free_list( &released );
+@@ -2771,7 +2783,7 @@
+     struct interaction_tracker *impl = impl_from_IInteractionTracker( iface );
+ 
+     if (!request_id) return E_POINTER;
+-    return interaction_tracker_update_position( impl, value, FALSE, TRUE, request_id );
++    return interaction_tracker_update_position( impl, value, FALSE, TRUE, FALSE, request_id );
+ }
+ 
+ static HRESULT WINAPI interaction_tracker_TryUpdatePositionBy( IInteractionTracker *iface,
+@@ -2780,16 +2792,38 @@
+     struct interaction_tracker *impl = impl_from_IInteractionTracker( iface );
+ 
+     if (!request_id) return E_POINTER;
+-    return interaction_tracker_update_position( impl, amount, TRUE, TRUE, request_id );
++    return interaction_tracker_update_position( impl, amount, TRUE, TRUE, FALSE, request_id );
+ }
+ 
+ static HRESULT WINAPI interaction_tracker_TryUpdatePositionWithAnimation( IInteractionTracker *iface,
+         IInspectable *animation, INT32 *request_id )
+ {
+     struct interaction_tracker *impl = impl_from_IInteractionTracker( iface );
++    ICompositionAnimation *composition_animation;
++    struct expression_value current = {3}, final;
++    struct Vector3 value;
+     HRESULT hr = S_OK;
+ 
+     if (!request_id) return E_POINTER;
++    /* The position goes to the end of the animation at once. */
++    if (animation && SUCCEEDED(IInspectable_QueryInterface( animation, &IID_ICompositionAnimation,
++            (void **)&composition_animation )))
++    {
++        ui_scroll_trace_animation( "tracker", impl, NULL, composition_animation );
++        EnterCriticalSection( &impl->animation_cs );
++        memcpy( current.f, &impl->position, sizeof(impl->position) );
++        LeaveCriticalSection( &impl->animation_cs );
++        hr = composition_animation_get_final_value( composition_animation, &impl->ICompositionObject_iface,
++                &current, &final );
++        ICompositionAnimation_Release( composition_animation );
++        if (SUCCEEDED(hr) && final.count == 3)
++        {
++            memcpy( &value, final.f, sizeof(value) );
++            return interaction_tracker_update_position( impl, value, FALSE, TRUE, TRUE, request_id );
++        }
++        FIXME( "iface %p, animation %p, could not get the final position, hr %#lx.\n", iface, animation, hr );
++        hr = S_OK;
++    }
+     EnterCriticalSection( &impl->animation_cs );
+     if (impl->notifications_closed) hr = RO_E_CLOSED;
+     else *request_id = interaction_tracker_next_request_id( impl );
+@@ -2800,6 +2834,7 @@
+ static HRESULT WINAPI interaction_tracker_TryUpdatePositionWithAdditionalVelocity(
+         IInteractionTracker *iface, struct Vector3 velocity, INT32 *request_id )
+ {
++    ui_scroll_trace( "tracker=%p velocidade=%.1f,%.1f\n", impl_from_IInteractionTracker( iface ), velocity.X, velocity.Y );
+     return tracker_inertia_add_velocity( impl_from_IInteractionTracker( iface ), velocity, 0.0f, NULL, request_id );
+ }
+ 
+@@ -2916,7 +2951,7 @@
+             position_update_option != InteractionTrackerPositionUpdateOption_AllowActiveCustomScaleAnimation)
+         return E_INVALIDARG;
+     return interaction_tracker_update_position( impl, value, FALSE,
+-            option == InteractionTrackerClampingOption_Auto, request_id );
++            option == InteractionTrackerClampingOption_Auto, FALSE, request_id );
+ }
+ 
+ static HRESULT WINAPI interaction_tracker4_QueryInterface( IInteractionTracker4 *iface,
+@@ -2977,7 +3012,7 @@
+     if (option != InteractionTrackerClampingOption_Auto && option != InteractionTrackerClampingOption_Disabled)
+         return E_INVALIDARG;
+     return interaction_tracker_update_position( impl, amount, TRUE,
+-            option == InteractionTrackerClampingOption_Auto, request_id );
++            option == InteractionTrackerClampingOption_Auto, FALSE, request_id );
+ }
+ 
+ static HRESULT WINAPI interaction_tracker4_get_IsInertiaFromImpulse( IInteractionTracker4 *iface,
+@@ -3095,6 +3130,7 @@
+     HRESULT hr;
+ 
+     TRACE( "iface %p, name %s, animation %p.\n", iface, debugstr_hstring( name ), animation );
++    ui_scroll_trace_animation( "tracker", impl, name, animation );
+     if (!name || !animation) return E_INVALIDARG;
+     EnterCriticalSection( &impl->animation_cs );
+     hr = impl->notifications_closed ? RO_E_CLOSED : S_OK;
+@@ -3369,6 +3405,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -3725,6 +3762,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+@@ -4182,6 +4220,7 @@
+     else
+     {
+         *out = NULL;
++        ui_scroll_trace_missing( __func__, iid );
+         return E_NOINTERFACE;
+     }
+     IUnknown_AddRef( (IUnknown *)*out );
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -96,6 +96,20 @@
+ HRESULT expression_animation_clone( IExpressionAnimation *animation, IExpressionAnimation **result );
+ HRESULT expression_animation_evaluate_scalar( IExpressionAnimation *animation, ICompositionObject *target, FLOAT *value );
+ 
++/* The value of an expression: count is 1 for a scalar or a boolean, 2 to 4 for a vector, 6 or 16 for a matrix. */
++struct expression_value
++{
++    UINT count;
++    FLOAT f[16];
++};
++
++HRESULT composition_animation_get_final_value( ICompositionAnimation *animation, ICompositionObject *target,
++        const struct expression_value *current, struct expression_value *value );
++void ui_scroll_trace_missing( const char *function, REFIID iid );
++BOOL ui_scroll_trace_enabled(void);
++void ui_scroll_trace( const char *format, ... );
++void ui_scroll_trace_animation( const char *object, const void *ptr, HSTRING name, ICompositionAnimation *animation );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \
