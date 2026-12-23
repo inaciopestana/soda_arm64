@@ -1,0 +1,10 @@
+LIBRARY webservices.dll
+EXPORTS
+WsCreateHeap
+WsCreateReader
+WsSetInput
+WsReadToStartElement
+WsReadType
+WsReadStartElement
+WsReadChars
+WsGetReaderNode
