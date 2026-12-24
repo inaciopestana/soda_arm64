@@ -47,7 +47,22 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
      /* fixup the antialiasing flags for that font */
      switch (aa_flags)
      {
-@@ -3128,7 +3155,7 @@
+@@ -2720,6 +2747,14 @@
+         memset( buf, 0, buflen );
+         pFT_Outline_Get_Bitmap( library, &glyph->outline, &ft_bitmap );
+ 
++        /* Without grid fitting stems are lighter. Give them some contrast, as Direct2D text has. */
++        if (is_smooth_text_enabled())
++        {
++            DWORD i;
++
++            for (i = 0; i < needed; i++) buf[i] = buf[i] * 765 / (buf[i] + 510);
++        }
++
+         if (max_level != 255)
+         {
+             INT row, col;
+@@ -3128,7 +3163,7 @@
      case GGO_GRAY4_BITMAP:
      case GGO_GRAY8_BITMAP:
      case WINE_GGO_GRAY16_BITMAP:
@@ -56,7 +71,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
          break;
      case WINE_GGO_HRGB_BITMAP:
      case WINE_GGO_HBGR_BITMAP:
-@@ -3200,6 +3227,12 @@
+@@ -3200,6 +3235,12 @@
      format &= ~GGO_UNHINTED;
  
      metrics = ft_face->glyph->metrics;
