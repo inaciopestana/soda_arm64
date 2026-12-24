@@ -1,0 +1,37 @@
+name: quick-test
+on:
+  push:
+    branches: [test/quick]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 xvfb xauth unzip xfwm4 x11-utils imagemagick dbus-x11 \
+            libfreetype6 libfontconfig1 libgnutls30t64 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
+            libxinerama1 libxcomposite1 libxxf86vm1 libdbus-1-3 libgl1 libegl1 libgl1-mesa-dri libvulkan1 libsecret-1-0 fonts-dejavu-core >/dev/null
+      - name: published runner and new files
+        run: |
+          mkdir -p "$HOME/q/new" "$HOME/q/rel"; cd "$HOME/q"
+          run="$(cat "$GITHUB_WORKSPACE/.github/quick-test/run")"; echo "run $run"
+          name="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name | select(endswith("-windows-ui"))')"
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D new; echo "$name" > new/name
+          gh release download soda-office365-r1 -R "$GITHUB_REPOSITORY" -p soda-office365-arm64.zip -D rel
+          unzip -q rel/soda-office365-arm64.zip -d rel; bash rel/soda-office365-arm64/install.sh "$HOME/q/runners" | tail -2
+      - name: test before and after
+        run: xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- bash .github/quick-test/test.sh "$HOME/q" 2>&1 | tee "$HOME/q/log.txt"
+      - name: publish on a branch
+        if: always()
+        run: |
+          cd "$HOME/q"; mkdir pub; cp log.txt pub/ || true; cp -r out pub/ || true; cp -r new pub/ || true
+          cd pub; git init -q -b quick-dlls; git add -A; git -c user.name=quick-test -c user.email=noreply@github.com commit -qm "quick DLLs and test of $GITHUB_SHA"
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" quick-dlls
