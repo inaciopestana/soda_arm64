@@ -1,0 +1,266 @@
+winex11: make the shadow windows of Office invisible without a compositing manager and keep them below other programs.
+
+Office surrounds its windows with four layered top-level windows (class MSO_BORDEREFFECT_WINDOW_CLASS), which draw
+the shadow and are the handles for resizing the window. The window manager does not manage them, so they stayed above
+the windows of every other program, as a black frame when there is no compositing manager to blend them.
+
+They are now raised only while the window that they surround is the active one (_NET_ACTIVE_WINDOW) and go to the
+bottom of the X stack otherwise. Without a compositing manager their X windows are InputOnly: nothing is drawn, and
+the mouse can still grab them. This replaces the restacking added for full-screen windows.
+
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1999,6 +1999,11 @@
+     TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
+ 
+     if (!(data = get_win_data( hwnd ))) return TRUE; /* use default surface */
++    if (data->input_only)
++    {
++        if (layered) data->layered = TRUE;
++        goto done; /* use default surface */
++    }
+     if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
+     {
+         Window window = get_x11_surface(previous)->window;
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -469,8 +469,13 @@
+            !NtUserInternalGetWindowText( hwnd, class_name, ARRAY_SIZE(class_name) );
+ }
+ 
+-/* Office draws the shadow of its windows with four layered top-level windows. The window manager
+- * does not manage them, so none of its windows can cover them. */
++/* Office surrounds its windows with four layered top-level windows, which draw a shadow and make it
++ * easier to resize the window with the mouse. The window manager does not manage them, so none of
++ * its windows can cover them, and without a compositing manager the shadow is solid black.
++ *
++ * They are kept above the other windows only while the window that they surround is the active one,
++ * and without a compositing manager their X windows are InputOnly: invisible, but the mouse can still
++ * grab them. */
+ static BOOL is_office_border( HWND hwnd )
+ {
+     static const WCHAR office_border[] = u"MSO_BORDEREFFECT_WINDOW_CLASS";
+@@ -484,6 +489,60 @@
+ /* number of windows of this process with covers_office_borders */
+ static LONG office_border_covers;
+ 
++/* shadow windows of this process that have an X window, protected by win_data_mutex */
++static struct list office_borders = LIST_INIT( office_borders );
++
++static BOOL has_compositing_manager( Display *display )
++{
++    char name[32];
++
++    snprintf( name, sizeof(name), "_NET_WM_CM_S%d", DefaultScreen( display ) );
++    return XGetSelectionOwner( display, XInternAtom( display, name, False ) ) != None;
++}
++
++/* check whether a shadow window surrounds the active window */
++static BOOL is_active_office_border( struct x11drv_win_data *data, HWND active )
++{
++    const RECT *border = &data->rects.window;
++    struct x11drv_win_data *active_data;
++    RECT outer, inner;
++
++    if (office_border_covers || IsRectEmpty( border )) return FALSE;
++    if (!is_net_supported( x11drv_atom(_NET_ACTIVE_WINDOW) )) return TRUE;
++    if (!(active_data = get_win_data( active ))) return FALSE; /* it belongs to another program */
++    outer = inner = active_data->rects.visible;
++    release_win_data( active_data );
++
++    InflateRect( &outer, 48, 48 );
++    InflateRect( &inner, -16, -16 );
++    if (border->left < outer.left || border->top < outer.top) return FALSE;
++    if (border->right > outer.right || border->bottom > outer.bottom) return FALSE;
++    return !intersect_rect( &inner, &inner, border );
++}
++
++static void restack_office_border( struct x11drv_win_data *data, Display *display, HWND active )
++{
++    BOOL lower = !is_active_office_border( data, active );
++
++    if (data->border_lowered == lower) return;
++    data->border_lowered = lower;
++    TRACE( "%s %p/%lx, active %p\n", lower ? "lowering" : "raising", data->hwnd, data->whole_window, active );
++    if (lower) XLowerWindow( display, data->whole_window );
++    else XRaiseWindow( display, data->whole_window );
++    XFlush( display );
++}
++
++/* restack the shadow windows of a thread, or all the ones of the process */
++static void restack_office_borders( struct x11drv_thread_data *thread_data, BOOL all )
++{
++    struct x11drv_win_data *data;
++
++    pthread_mutex_lock( &win_data_mutex );
++    LIST_FOR_EACH_ENTRY( data, &office_borders, struct x11drv_win_data, office_border_entry )
++        if (all || data->display == thread_data->display) restack_office_border( data, thread_data->display, thread_data->active_hwnd );
++    pthread_mutex_unlock( &win_data_mutex );
++}
++
+ /***********************************************************************
+  *		is_window_managed
+  *
+@@ -609,6 +668,7 @@
+     if (!(ex_style & WS_EX_TRANSPARENT)) attr->event_mask |= (PointerMotionMask | ButtonPressMask |
+                                                               ButtonReleaseMask | EnterWindowMask);
+ 
++    if (data->input_only) return CWEventMask;
+     return (CWSaveUnder | CWColormap | CWBorderPixel | CWBackPixel |
+             CWEventMask | CWBitGravity | CWBackingStore);
+ }
+@@ -2454,6 +2514,9 @@
+     current_hwnd = hwnd_from_window( data->display, value );
+     pending_hwnd = hwnd_from_window( data->display, *pending );
+ 
++    data->active_hwnd = current_hwnd;
++    restack_office_borders( data, FALSE );
++
+     received = wine_dbg_sprintf( "_NET_ACTIVE_WINDOW %p/%lx serial %lu time %lu", current_hwnd, value, serial, time );
+     expected = *expect_serial ? wine_dbg_sprintf( ", expected %p/%lx serial %lu", pending_hwnd, *pending, *expect_serial ) : "";
+     if (!handle_state_change( serial, expect_serial, sizeof(value), &value, desired, pending,
+@@ -2651,7 +2714,7 @@
+             HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
+             if (parent && parent != NtUserGetDesktopWindow()) above = FALSE;
+         }
+-        if (above && office_border_covers && is_office_border( data->hwnd )) above = FALSE;
++        if (above && data->office_border && !is_active_office_border( data, x11drv_thread_data()->active_hwnd )) above = FALSE;
+         /* should use stack_mode Below but most window managers don't get it right */
+         /* and Above with a sibling doesn't work so well either, so we ignore it */
+     }
+@@ -2668,6 +2731,7 @@
+                                         window_rect.top - old_rects->window.top );
+ 
+     window_set_config( data, get_window_screen_rect( data, new_rect ), above );
++    if (data->office_border) restack_office_border( data, data->display, x11drv_thread_data()->active_hwnd );
+ }
+ 
+ 
+@@ -2971,6 +3035,13 @@
+         data->whole_colormap = XCreateColormap( data->display, root_window, data->vis.visual, AllocNone );
+ 
+     data->managed = is_window_managed( data->hwnd, SWP_NOACTIVATE, FALSE );
++    if (!data->managed && is_office_border( data->hwnd ))
++    {
++        data->office_border = TRUE;
++        list_add_tail( &office_borders, &data->office_border_entry );
++        data->input_only = (NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) &&
++                           data->vis.visualid == default_visual.visualid && !has_compositing_manager( data->display );
++    }
+     mask = get_window_attributes( data, &attr ) | CWOverrideRedirect;
+     attr.override_redirect = !data->managed;
+ 
+@@ -2981,9 +3052,10 @@
+ 
+     rect = get_window_screen_rect( data, data->rects.visible );
+     pos = virtual_screen_to_root( rect.left, rect.top );
+-    data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y,
+-                                        cx, cy, 0, data->vis.depth, InputOutput,
+-                                        data->vis.visual, mask, &attr );
++    data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y, cx, cy, 0,
++                                        data->input_only ? 0 : data->vis.depth,
++                                        data->input_only ? InputOnly : InputOutput,
++                                        data->input_only ? (Visual *)CopyFromParent : data->vis.visual, mask, &attr );
+     if (!data->whole_window) goto done;
+     set_wine_allow_flip( data->whole_window, 0 );
+ 
+@@ -3050,6 +3122,8 @@
+     data->whole_window = data->client_window = 0;
+     data->whole_colormap = 0;
+     data->managed = FALSE;
++    if (data->office_border) list_remove( &data->office_border_entry );
++    data->office_border = data->border_lowered = data->input_only = FALSE;
+ 
+     memset( &data->desired_state, 0, sizeof(data->desired_state) );
+     memset( &data->pending_state, 0, sizeof(data->pending_state) );
+@@ -3096,6 +3170,7 @@
+     BOOL same_visual = (data->vis.visualid == vis->visualid);
+     Window client_window = data->client_window;
+ 
++    if (data->input_only) return;
+     if (!data->use_alpha == !use_alpha && same_visual) return;
+     data->use_alpha = use_alpha;
+ 
+@@ -3604,6 +3679,12 @@
+     {
+         escape.drawable = data->whole_window;
+         escape.visual = data->vis;
++        if (data->input_only)  /* there is nothing to draw on */
++        {
++            static Pixmap dummy;
++            if (!dummy) dummy = XCreatePixmap( gdi_display, root_window, 1, 1, data->vis.depth );
++            escape.drawable = dummy;
++        }
+ 
+         if ((emulated_mode_offset = data->rects.window.left - data->rects.visible.left) > 0)
+             OffsetRect( &escape.dc_rect, emulated_mode_offset, 0 );
+@@ -4148,34 +4229,6 @@
+ }
+ 
+ 
+-/* The outline of the normal PowerPoint window was drawn over its full-screen slide show: keep the
+- * Office shadows at the bottom of the X stack while a full-screen window of the process is shown. */
+-static void restack_office_borders( BOOL cover )
+-{
+-    LONG covers = cover ? InterlockedIncrement( &office_border_covers ) : InterlockedDecrement( &office_border_covers );
+-    Display *display = x11drv_thread_data()->display;
+-    BOOL found = FALSE;
+-    Window window;
+-    DWORD pid;
+-    HWND hwnd;
+-
+-    if (!cover && covers) return;  /* there is another one */
+-    X11DRV_expect_error( display, host_window_error, NULL );
+-    for (hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD ); hwnd;
+-         hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
+-    {
+-        if (!is_office_border( hwnd ) || !NtUserGetWindowThread( hwnd, &pid )) continue;
+-        if (pid != GetCurrentProcessId() || !(window = X11DRV_get_whole_window( hwnd ))) continue;
+-        TRACE( "%s %p/%lx\n", cover ? "lowering" : "raising", hwnd, window );
+-        if (cover) XLowerWindow( display, window );
+-        else XRaiseWindow( display, window );
+-        found = TRUE;
+-    }
+-    if (X11DRV_check_error()) TRACE( "An Office shadow disappeared during restacking\n" );
+-    if (found) XFlush( display );
+-}
+-
+-
+ /***********************************************************************
+  *		WindowPosChanged   (X11DRV.@)
+  */
+@@ -4339,7 +4392,12 @@
+     XFlush( data->display );  /* make sure changes are done before we start painting again */
+     release_win_data( data );
+ 
+-    if (borders_changed) restack_office_borders( covers_borders );
++    if (borders_changed)
++    {
++        if (covers_borders) InterlockedIncrement( &office_border_covers );
++        else InterlockedDecrement( &office_border_covers );
++        restack_office_borders( x11drv_thread_data(), TRUE );
++    }
+     if (update_children) sync_layered_children( hwnd, repaint_children );
+     else if (layered_child) restack_layered_siblings( hwnd );
+     if (restore_window)
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -429,6 +429,7 @@
+     struct display_state pending_state;       /* display state tracking the pending / requested state */
+     struct display_state current_state;       /* display state tracking the current X11 state */
+     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
++    HWND     active_hwnd;                     /* window of _NET_ACTIVE_WINDOW, the desktop if it is not a Wine window */
+ 
+     UINT ignore_focus_hack : 1;
+ };
+@@ -705,6 +706,10 @@
+     UINT        force_below_hack : 1; /* hacking fullscreen black window which is supposed to be order after another window */
+     UINT        reveal_on_surface_flush : 1; /* reveal an Office popup after its contents are painted */
+     UINT        covers_office_borders : 1; /* full-screen window, the shadows of the Office windows must stay below it */
++    UINT        office_border : 1; /* one of the windows that draw the shadow of an Office window */
++    UINT        border_lowered : 1; /* that shadow window is at the bottom of the X stack */
++    UINT        input_only : 1; /* the X window only takes input, it has no contents */
++    struct list office_border_entry; /* entry in the list of shadow windows of the process */
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
