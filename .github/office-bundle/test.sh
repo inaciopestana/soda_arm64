@@ -8,7 +8,7 @@ x86_64-w64-mingw32-gcc "$here/dialog-smoke.c" -O2 -w -o "$w/dialog.exe" -lole32 
 x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.exe" -lole32 -lruntimeobject
 unzip -q "$out/soda-office365-arm64.zip" -d "$w/unzipped"
 bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners"
-bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners" | grep 'ja instalado'
+bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners" | grep 'already installed'
 r="$w/runners/$(cat "$out/name")"
 export WINEPREFIX="$w/prefix" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder=d;mscoree=d;mshtml=d' LIBGL_ALWAYS_SOFTWARE=1
 export FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu"
@@ -16,9 +16,9 @@ timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
 bad=0
 check() { if grep -qFx "$2" "$3"; then echo "OK   $1"; else echo "FAIL $1"; bad=$((bad+1)); fi; }
 echo "== webservices"; { timeout 120 "$r/bin/wine" "$w/ws.exe" || true; } | tr -d '\r' | tee "$w/ws.log"
-check "empty optional string" 'vazio=ok' "$w/ws.log"; check "WsReadChars stops at the end of the element" 'texto=ok' "$w/ws.log"
+check "empty optional string" 'empty=ok' "$w/ws.log"; check "WsReadChars stops at the end of the element" 'text=ok' "$w/ws.log"
 echo "== file dialog"; { timeout 300 "$r/bin/wine" "$w/dialog.exe" || true; } | tr -d '\r' | tee "$w/dialog.log"
-check "file dialog in local and cloud folders" 'FIM falhas=0' "$w/dialog.log"
+check "file dialog in local and cloud folders" 'END failures=0' "$w/dialog.log"
 echo "== windows.ui used with Office 2108"
 cp "$r/share/office365/windows.ui.2108.dll" "$WINEPREFIX/drive_c/windows/system32/"
 "$r/bin/wine" reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.Composition.CompositionEffectSourceParameter' /v DllPath /d 'C:\windows\system32\windows.ui.2108.dll' /f

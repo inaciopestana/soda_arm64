@@ -15,7 +15,7 @@ cp "$archive" "$pkg/"
 tar -C "$repo" -cJf "$pkg/patches.tar.xz" wine-tkg-userpatches
 sed "s/@NOME@/$name/g" "$here/install.sh" > "$pkg/install.sh"; chmod 755 "$pkg/install.sh"
 sha="$(tar -xJOf "$archive" "$name/share/soda/build.json" | jq -r .source_identities.recipe.revision)"
-sed "s/@NOME@/$name/g; s/@SHA@/$sha/g; s/@WINE@/${VALVE_WINE_COMMIT:-0509a0b}/g" "$here/LEIAME.txt" > "$pkg/README.txt"
+sed "s/@NOME@/$name/g; s/@SHA@/$sha/g; s/@WINE@/${VALVE_WINE_COMMIT:-0509a0b}/g" "$here/README.txt" > "$pkg/README.txt"
 ( cd "$pkg" && sha256sum "$name.tar.xz" windows.ui.2108.dll patches.tar.xz > SHA256SUMS )
 ( cd "$out" && zip -0 -q -r soda-office365-arm64.zip soda-office365-arm64 && sha256sum soda-office365-arm64.zip | tee soda-office365-arm64.zip.sha256 )
 echo "$name" > "$out/name"; ls -la "$out" "$pkg"

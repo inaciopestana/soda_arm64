@@ -6,7 +6,7 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
-Fixes on top of Soda 39 for Office (patches `*-office-01` to `*-office-08`, plus the earlier ones in the same folder):
+Fixes on top of Soda 39 for Office (patches `*-office-01` to `*-office-13`, plus the earlier ones in the same folder):
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|
@@ -17,6 +17,11 @@ Fixes on top of Soda 39 for Office (patches `*-office-01` to `*-office-08`, plus
 | `shell32`, `comdlg32` | file dialog did not support folders of shell extensions | rows without names in Browse / Save As |
 | `windows.ui` | surface scroll and transform/parent animations ignored | page did not scroll (Office 2105) |
 | `onlineid` | request failed when the sign-in bridge's queue was full | occasional warning triangle on the account |
+| `dxgi` | no frame latency object for Direct3D 10/11 | the slide show of PowerPoint stayed white |
+| `winex11` | the shadow windows of Office stayed above full-screen windows | a black rectangle over the slide show |
+| `dwrite` | letters fitted to the pixel grid, at a rounded size and position | visible steps in the curves of the letters, uneven spacing |
+| `d2d1` | no antialiasing of shapes and large text, strokes did not follow curves, arcs were lines | jagged shapes and slide titles, curves drawn as straight lines |
+| `win32u` | menus with old ClearType text (option `SmoothText`, set by the installer) | color fringes in the letters of menus and boxes |
 
 Based on [Soda](https://github.com/bottlesdevs/wine) by the Bottles developers, Valve's Wine/Proton and [FEX-Emu](https://github.com/FEX-Emu/FEX). Wine is LGPL-2.1-or-later. No Microsoft files are included.
 

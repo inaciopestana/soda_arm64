@@ -107,13 +107,13 @@ static DWORD WINAPI robo(void*p){ WCHAR b[300]; int k; for(k=0;k<300&&!dlg;k++){
   if(IsWindow(dlg)) PostMessageW(dlg,WM_COMMAND,IDCANCEL,0); return 0; }
 static DWORD WINAPI vigia(void*p){ Sleep(240000); P("TEMPO ESGOTADO\n"); registra(0); ExitProcess(9); }
 static void janela(const WCHAR*onde,const WCHAR*quer){ IFileDialog*d=NULL; IShellItem*it=NULL; LPITEMIDLIST pidl=NULL; HRESULT hr; HANDLE t; WCHAR*s=NULL; COMDLG_FILTERSPEC fs[]={{L"Word",L"*.docx"}}; DWORD o=0;
-  dlg=NULL; hr=SHParseDisplayName(onde,NULL,&pidl,0,NULL); if(FAILED(hr)){ char x[60]; wsprintfA(x,"abrir a pasta %08x",(UINT)hr); diz(x,0,onde); return; } SHCreateItemFromIDList(pidl,&IID_IShellItem,(void**)&it);
+  dlg=NULL; hr=SHParseDisplayName(onde,NULL,&pidl,0,NULL); if(FAILED(hr)){ char x[60]; wsprintfA(x,"open the folder %08x",(UINT)hr); diz(x,0,onde); return; } SHCreateItemFromIDList(pidl,&IID_IShellItem,(void**)&it);
   hr=CoCreateInstance(&CLSID_FileSaveDialog,NULL,CLSCTX_INPROC_SERVER,&IID_IFileDialog,(void**)&d); if(!d){ diz("criar a janela",0,L""); return; }
   IFileDialog_SetTitle(d,titulo); IFileDialog_SetFileTypes(d,1,fs); IFileDialog_SetFolder(d,it); IFileDialog_SetFileName(d,L"teste"); t=CreateThread(NULL,0,robo,NULL,0,NULL); hr=IFileDialog_Show(d,NULL); WaitForSingleObject(t,INFINITE); IShellItem_Release(it); it=NULL;
   if(hr==S_OK&&IFileDialog_GetResult(d,&it)==S_OK) IShellItem_GetDisplayName(it,(SIGDN)0x8004c000,&s); diz("salvar com nome novo",s&&!lstrcmpiW(s,quer),s?s:L"-"); IFileDialog_Release(d); }
 int main(void){ WCHAR u[600],q[600]; HANDLE f; DWORD ck; OleInitialize(NULL); CreateThread(NULL,0,vigia,NULL,0,NULL); registra(1); CoRegisterClassObject(&CLSID_Prova,(IUnknown*)&fab,CLSCTX_INPROC_SERVER,REGCLS_MULTIPLEUSE,&ck);
   GetTempPathW(260,tmp); lstrcatW(tmp,L"prova-janela"); CreateDirectoryW(tmp,0); wsprintfW(u,L"%s\\Sub",tmp); CreateDirectoryW(u,0); wsprintfW(u,L"%s\\Ata.docx",tmp); f=CreateFileW(u,GENERIC_WRITE,0,0,CREATE_ALWAYS,0,0); CloseHandle(f); wsprintfW(u,L"%s\\Sub\\Tese.docx",tmp); f=CreateFileW(u,GENERIC_WRITE,0,0,CREATE_ALWAYS,0,0); CloseHandle(f);
-  parte="local"; titulo=L"Prova 1 de 2 (nao mexa)"; wsprintfW(q,L"%s\\novo.docx",tmp); janela(tmp,q); 
-  parte="nuvem"; nuvem=1; titulo=L"Prova 2 de 2 (nao mexa)"; StringFromGUID2(&CLSID_Prova,q,100); wsprintfW(u,L"::%s\\%s",q,RAIZ); janela(u,RAIZ L"/novo.docx");
+  parte="local"; titulo=L"Test 1 of 2 (do not touch)"; wsprintfW(q,L"%s\\novo.docx",tmp); janela(tmp,q); 
+  parte="nuvem"; nuvem=1; titulo=L"Test 2 of 2 (do not touch)"; StringFromGUID2(&CLSID_Prova,q,100); wsprintfW(u,L"::%s\\%s",q,RAIZ); janela(u,RAIZ L"/novo.docx");
   wsprintfW(u,L"%s\\Sub\\Tese.docx",tmp); DeleteFileW(u); wsprintfW(u,L"%s\\Sub",tmp); RemoveDirectoryW(u); wsprintfW(u,L"%s\\Ata.docx",tmp); DeleteFileW(u); RemoveDirectoryW(tmp);
-  registra(0); P("FIM falhas=%d\n",erros); ExitProcess(erros?1:0); }
+  registra(0); P("END failures=%d\n",erros); ExitProcess(erros?1:0); }
