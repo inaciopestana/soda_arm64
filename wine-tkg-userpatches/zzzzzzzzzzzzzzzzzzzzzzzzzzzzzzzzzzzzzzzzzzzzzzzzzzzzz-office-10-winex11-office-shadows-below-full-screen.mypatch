@@ -1,0 +1,115 @@
+winex11: keep the shadow windows of Office below full-screen windows of the same process.
+
+Office draws the shadow of a window with four layered top-level windows (class MSO_BORDEREFFECT_WINDOW_CLASS)
+which the window manager does not manage, so they stay above every managed window: the outline of the normal
+PowerPoint window was drawn over its full-screen slide show.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -469,6 +469,21 @@
+            !NtUserInternalGetWindowText( hwnd, class_name, ARRAY_SIZE(class_name) );
+ }
+ 
++/* Office draws the shadow of its windows with four layered top-level windows. The window manager
++ * does not manage them, so none of its windows can cover them. */
++static BOOL is_office_border( HWND hwnd )
++{
++    static const WCHAR office_border[] = u"MSO_BORDEREFFECT_WINDOW_CLASS";
++    WCHAR class_name[64];
++    UNICODE_STRING name = {.Buffer = class_name, .MaximumLength = sizeof(class_name)};
++
++    return NtUserGetClassName( hwnd, FALSE, &name ) == ARRAY_SIZE(office_border) - 1 &&
++           !wcsncmp( class_name, office_border, ARRAY_SIZE(office_border) - 1 );
++}
++
++/* number of windows of this process with covers_office_borders */
++static LONG office_border_covers;
++
+ /***********************************************************************
+  *		is_window_managed
+  *
+@@ -2636,6 +2651,7 @@
+             HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
+             if (parent && parent != NtUserGetDesktopWindow()) above = FALSE;
+         }
++        if (above && office_border_covers && is_office_border( data->hwnd )) above = FALSE;
+         /* should use stack_mode Below but most window managers don't get it right */
+         /* and Above with a sibling doesn't work so well either, so we ignore it */
+     }
+@@ -3160,6 +3176,7 @@
+ 
+     if (!(data = get_win_data( hwnd ))) return;
+ 
++    if (data->covers_office_borders) InterlockedDecrement( &office_border_covers );
+     destroy_whole_window( data, FALSE );
+     if (thread_data->last_focus == hwnd) thread_data->last_focus = 0;
+     if (thread_data->last_xic_hwnd == hwnd) thread_data->last_xic_hwnd = 0;
+@@ -4131,6 +4148,34 @@
+ }
+ 
+ 
++/* The outline of the normal PowerPoint window was drawn over its full-screen slide show: keep the
++ * Office shadows at the bottom of the X stack while a full-screen window of the process is shown. */
++static void restack_office_borders( BOOL cover )
++{
++    LONG covers = cover ? InterlockedIncrement( &office_border_covers ) : InterlockedDecrement( &office_border_covers );
++    Display *display = x11drv_thread_data()->display;
++    BOOL found = FALSE;
++    Window window;
++    DWORD pid;
++    HWND hwnd;
++
++    if (!cover && covers) return;  /* there is another one */
++    X11DRV_expect_error( display, host_window_error, NULL );
++    for (hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD ); hwnd;
++         hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
++    {
++        if (!is_office_border( hwnd ) || !NtUserGetWindowThread( hwnd, &pid )) continue;
++        if (pid != GetCurrentProcessId() || !(window = X11DRV_get_whole_window( hwnd ))) continue;
++        TRACE( "%s %p/%lx\n", cover ? "lowering" : "raising", hwnd, window );
++        if (cover) XLowerWindow( display, window );
++        else XRaiseWindow( display, window );
++        found = TRUE;
++    }
++    if (X11DRV_check_error()) TRACE( "An Office shadow disappeared during restacking\n" );
++    if (found) XFlush( display );
++}
++
++
+ /***********************************************************************
+  *		WindowPosChanged   (X11DRV.@)
+  */
+@@ -4145,6 +4190,7 @@
+     BOOL layered_child = (ex_style & WS_EX_LAYERED) && (new_style & WS_CHILD);
+     BOOL activate = !(swp_flags & SWP_NOACTIVATE);
+     BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
++    BOOL covers_borders, borders_changed;
+ 
+     if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
+     set_surface_window_rects( surface, new_rects );
+@@ -4287,9 +4333,13 @@
+     /* if window was fullscreen and is being hidden, release cursor clipping */
+     was_fullscreen &= data->desired_state.wm_state != NormalState;
+ 
++    covers_borders = data->managed && data->is_fullscreen && desired_state == NormalState;
++    if ((borders_changed = covers_borders != data->covers_office_borders)) data->covers_office_borders = covers_borders;
++
+     XFlush( data->display );  /* make sure changes are done before we start painting again */
+     release_win_data( data );
+ 
++    if (borders_changed) restack_office_borders( covers_borders );
+     if (update_children) sync_layered_children( hwnd, repaint_children );
+     else if (layered_child) restack_layered_siblings( hwnd );
+     if (restore_window)
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -704,6 +704,7 @@
+     UINT        net_wm_state_hack : 1; /* hacking around KWin sticky fullscreen windows */
+     UINT        force_below_hack : 1; /* hacking fullscreen black window which is supposed to be order after another window */
+     UINT        reveal_on_surface_flush : 1; /* reveal an Office popup after its contents are painted */
++    UINT        covers_office_borders : 1; /* full-screen window, the shadows of the Office windows must stay below it */
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
