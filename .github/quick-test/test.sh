@@ -11,11 +11,17 @@ xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false; xfwm4 --c
 timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
 xsetroot -solid '#3060a0' 2>/dev/null
 tests() {
-  echo "===== $1: frame latency"; timeout 180 "$r/bin/wine" "$q/latency.exe" 2>&1 | tr -d '\r' | tee "$q/out/latency-$1.txt"
-  echo "===== $1: shadows"
-  timeout 180 "$r/bin/wine" "$q/shadows.exe" 2>/dev/null | while read -r _ s; do s=${s%$'\r'}; sleep 0.5; import -window root "$q/out/$1-$s.png"
-    # a dark outline 4 pixels outside the window: count its pixels on the row through the middle of the top shadow
-    echo "$s: $(convert "$q/out/$1-$s.png" -crop 400x1+250+145 -depth 8 -unique-colors txt: | tail -n +2 | awk '{print $3}' | tr '\n' ' ')"; done
+  echo "===== $1: scene"; for i in 1 2; do timeout 120 "$r/bin/wine" "$here/scene.exe" "Z:$q/out/scene-$1.ppm" 100 2>/dev/null; done
+  WINE_D2D_NO_AA=1 WINE_DWRITE_GRID_FIT=1 timeout 120 "$r/bin/wine" "$here/scene.exe" "Z:$q/out/scene-$1-off.ppm" 100 2>/dev/null
+  for f in "$q"/out/*.ppm; do convert "$f" "${f%.ppm}.png"; rm "$f"; done
+  timeout 60 "$r/bin/wine" "$here/menu.exe" "Z:$q/out/menu-$1.ppm" 2>/dev/null | head -2
+  "$r/bin/wine" reg add 'HKCU\Software\Wine\Fonts' /v SmoothText /d Y /f >/dev/null 2>&1
+  timeout 60 "$r/bin/wine" "$here/menu.exe" "Z:$q/out/menu-$1-smooth.ppm" 2>/dev/null | head -1
+  "$r/bin/wine" reg delete 'HKCU\Software\Wine\Fonts' /v SmoothText /f >/dev/null 2>&1
+  for f in "$q"/out/*.ppm; do convert "$f" "${f%.ppm}.png"; rm "$f"; done
+  for t in "d2d1 d2d1" "dwrite font" "dwrite layout" "dwrite analyzer"; do set -- $1 $t
+    timeout 300 "$r/bin/wine" "$here/$2_test.exe" "$3" > "$q/out/test-$1-$2-$3.txt" 2>/dev/null
+    echo "== $1 $2 $3: $(grep -a 'tests executed' "$q/out/test-$1-$2-$3.txt" | tail -1 | tr -d '\r')"; done
   "$r/bin/wineserver" -k; "$r/bin/wineserver" -w
 }
 tests before
