@@ -18,4 +18,6 @@ Fixes on top of Soda 39 for Office (patches `*-office-01` to `*-office-08`, plus
 | `windows.ui` | surface scroll and transform/parent animations ignored | page did not scroll (Office 2105) |
 | `onlineid` | request failed when the sign-in bridge's queue was full | occasional warning triangle on the account |
 
-Based on [Soda](https://github.com/bottlesdevs/wine) by the Bottles developers, Valve's Wine/Proton and [FEX-Emu](https://github.com/FEX-Emu/FEX). Wine is LGPL-2.1-or-later. No Microsoft files are included. Source commit: @SHA@.
+Based on [Soda](https://github.com/bottlesdevs/wine) by the Bottles developers, Valve's Wine/Proton and [FEX-Emu](https://github.com/FEX-Emu/FEX). Wine is LGPL-2.1-or-later. No Microsoft files are included.
+
+**Source:** commit [`@SHA@`](https://github.com/inaciopestana/soda_arm64/tree/@SHA@) of the branch `link-records-39-geometries`. The tag of this release only marks the default branch, so the automatic "Source code" files below are not the source of this build; all its patches are inside the zip (`patches.tar.xz`).
