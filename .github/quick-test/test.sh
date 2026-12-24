@@ -13,7 +13,7 @@ xsetroot -solid '#3060a0' 2>/dev/null
 tests() {
   echo "===== $1: frame latency"; timeout 180 "$r/bin/wine" "$q/latency.exe" 2>&1 | tr -d '\r' | tee "$q/out/latency-$1.txt"
   echo "===== $1: shadows"
-  timeout 180 "$r/bin/wine" "$q/shadows.exe" 2>/dev/null | tr -d '\r' | while read -r _ s; do sleep 0.5; import -window root "$q/out/$1-$s.png"
+  timeout 180 "$r/bin/wine" "$q/shadows.exe" 2>/dev/null | while read -r _ s; do s=${s%$'\r'}; sleep 0.5; import -window root "$q/out/$1-$s.png"
     # a dark outline 4 pixels outside the window: count its pixels on the row through the middle of the top shadow
     echo "$s: $(convert "$q/out/$1-$s.png" -crop 400x1+250+145 -depth 8 -unique-colors txt: | tail -n +2 | awk '{print $3}' | tr '\n' ' ')"; done
   "$r/bin/wineserver" -k; "$r/bin/wineserver" -w
