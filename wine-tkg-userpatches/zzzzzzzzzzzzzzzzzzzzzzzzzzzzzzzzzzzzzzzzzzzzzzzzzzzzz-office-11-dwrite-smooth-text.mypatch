@@ -1,0 +1,471 @@
+dwrite: smooth text: antialiased in both directions, at its exact size and at quarters of a pixel.
+
+Glyphs were loaded at the font size truncated to whole pixels (14 for 11pt text), grid fitted for that size, scaled for
+the display and put at whole pixels: curves had flat tops with visible steps, and the space between letters was uneven.
+They are now drawn at the exact final size and position without grid fitting, like the symmetric rendering modes of
+DirectWrite. Glyph outlines come from the design units. The bitmaps of scaled text are cached now, so text is also
+cheaper to draw. WINE_DWRITE_GRID_FIT=1 restores the old bitmaps.
+
+diff --git a/dlls/dwrite/dwrite_private.h b/dlls/dwrite/dwrite_private.h
+--- a/dlls/dwrite/dwrite_private.h
++++ b/dlls/dwrite/dwrite_private.h
+@@ -590,6 +590,9 @@
+     RECT bbox;
+     BYTE *buf;
+     DWRITE_MATRIX *m;
++    /* Not grid fitted, with the pixel offset from 0 to 3 quarters. */
++    BOOL smooth;
++    unsigned int offset_x, offset_y;
+ };
+ 
+ enum dwrite_outline_tags
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -156,9 +156,15 @@
+     return entry->advance;
+ }
+ 
++/* The grid fitted glyph keeps the value used for its advance, the smooth ones have an entry for each offset. */
++static unsigned short glyphbitmap_cache_mode(const struct dwrite_glyphbitmap *bitmap)
++{
++    return bitmap->smooth ? 0x100 | bitmap->offset_y << 2 | bitmap->offset_x : DWRITE_MEASURING_MODE_NATURAL;
++}
++
+ void dwrite_fontface_get_glyph_bbox(IDWriteFontFace *iface, struct dwrite_glyphbitmap *bitmap)
+ {
+-    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = DWRITE_MEASURING_MODE_NATURAL };
++    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = glyphbitmap_cache_mode(bitmap) };
+     struct dwrite_fontface *fontface = unsafe_impl_from_IDWriteFontFace(iface);
+     struct get_glyph_bbox_params params;
+     struct cache_entry *entry;
+@@ -167,6 +173,9 @@
+     params.simulations = bitmap->simulations;
+     params.glyph = bitmap->glyph;
+     params.emsize = bitmap->emsize;
++    params.smooth = bitmap->smooth;
++    params.offset_x = bitmap->offset_x / 4.0f;
++    params.offset_y = bitmap->offset_y / 4.0f;
+     matrix_2x2_from_dwrite_matrix(&params.m, bitmap->m ? bitmap->m : &identity);
+ 
+     EnterCriticalSection(&fontface->cs);
+@@ -197,7 +206,7 @@
+ static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface, DWRITE_RENDERING_MODE1 rendering_mode,
+         unsigned int *is_1bpp, struct dwrite_glyphbitmap *bitmap)
+ {
+-    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = DWRITE_MEASURING_MODE_NATURAL };
++    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = glyphbitmap_cache_mode(bitmap) };
+     struct get_glyph_bitmap_params params;
+     const RECT *bbox = &bitmap->bbox;
+     unsigned int bitmap_size, _1bpp;
+@@ -212,6 +221,9 @@
+     params.glyph = bitmap->glyph;
+     params.mode = rendering_mode;
+     params.emsize = bitmap->emsize;
++    params.smooth = bitmap->smooth;
++    params.offset_x = bitmap->offset_x / 4.0f;
++    params.offset_y = bitmap->offset_y / 4.0f;
+     params.bbox = bitmap->bbox;
+     params.pitch = bitmap->pitch;
+     params.bitmap = bitmap->buf;
+@@ -265,7 +277,7 @@
+ {
+     wine_rb_init(&fontface->cache.tree, fontface_cache_compare);
+     list_init(&fontface->cache.mru);
+-    fontface->cache.max_size = 0x8000;
++    fontface->cache.max_size = 0x80000;
+ }
+ 
+ static void fontface_cache_clear(struct dwrite_fontface *fontface)
+@@ -5837,9 +5849,77 @@
+     return refcount;
+ }
+ 
++static BOOL glyphrunanalysis_is_smooth(const struct dwrite_glyphrunanalysis *analysis)
++{
++    static int grid_fit = -1;
++
++    if (grid_fit < 0) grid_fit = !!GetEnvironmentVariableW(L"WINE_DWRITE_GRID_FIT", NULL, 0);
++    return !grid_fit && analysis->rendering_mode != DWRITE_RENDERING_MODE1_ALIASED;
++}
++
++/* Size and transform for the bitmaps of the run. The scale goes to the size, so that outlines keep their precision
++ * and most glyphs do not need a transform (transformed glyphs are not cached). */
++static void glyphrunanalysis_init_glyph_bitmap(const struct dwrite_glyphrunanalysis *analysis,
++        struct dwrite_glyphbitmap *bitmap, DWRITE_MATRIX *m)
++{
++    float scale;
++
++    memset(bitmap, 0, sizeof(*bitmap));
++    bitmap->simulations = IDWriteFontFace_GetSimulations(analysis->run.fontFace);
++    bitmap->emsize = analysis->run.fontEmSize;
++    bitmap->smooth = glyphrunanalysis_is_smooth(analysis);
++    if (!(analysis->flags & RUNANALYSIS_USE_TRANSFORM))
++        return;
++
++    *m = analysis->m;
++    bitmap->m = m;
++    if (!bitmap->smooth)
++        return;
++
++    scale = max(hypotf(m->m11, m->m12), hypotf(m->m21, m->m22));
++    if (!(scale > 0.0f) || !isfinite(scale))
++        return;
++    bitmap->emsize *= scale;
++    m->m11 /= scale;
++    m->m12 /= scale;
++    m->m21 /= scale;
++    m->m22 /= scale;
++    if (fabsf(m->m11 - 1.0f) < 0.0001f && fabsf(m->m22 - 1.0f) < 0.0001f
++            && fabsf(m->m12) < 0.0001f && fabsf(m->m21) < 0.0001f)
++        bitmap->m = NULL;
++}
++
++/* Whole pixel of the glyph origin; the rest goes to the offset of the bitmap, in quarters of a pixel. The baseline is
++ * always at a whole pixel for upright text. */
++static void glyphrunanalysis_set_glyph(const struct dwrite_glyphrunanalysis *analysis, unsigned int i,
++        struct dwrite_glyphbitmap *bitmap, POINT *origin)
++{
++    const D2D1_POINT_2F *o = &analysis->origins[i];
++    float x = o->x, y = o->y;
++
++    bitmap->glyph = analysis->run.glyphIndices[i];
++    if (bitmap->smooth)
++    {
++        BOOL transform = !!(analysis->flags & RUNANALYSIS_USE_TRANSFORM);
++
++        x = floorf(x * 4.0f + 0.5f) / 4.0f;
++        y = floorf(y * 4.0f + 0.5f) / 4.0f;
++        if (!transform || !analysis->m.m12)
++            y = floorf(o->y + 0.5f);
++        else if (!analysis->m.m11)
++            x = floorf(o->x + 0.5f);
++    }
++    origin->x = floorf(x);
++    origin->y = floorf(y);
++    bitmap->offset_x = bitmap->smooth ? (unsigned int)((x - origin->x) * 4.0f) & 3 : 0;
++    bitmap->offset_y = bitmap->smooth ? (unsigned int)((y - origin->y) * 4.0f) & 3 : 0;
++}
++
+ static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *analysis, RECT *bounds)
+ {
+     struct dwrite_glyphbitmap glyph_bitmap;
++    DWRITE_MATRIX m;
++    POINT origin;
+     UINT32 i;
+ 
+     if (analysis->flags & RUNANALYSIS_BOUNDS_READY) {
+@@ -5850,17 +5930,13 @@
+     if (analysis->run.isSideways)
+         FIXME("sideways runs are not supported.\n");
+ 
+-    memset(&glyph_bitmap, 0, sizeof(glyph_bitmap));
+-    glyph_bitmap.simulations = IDWriteFontFace_GetSimulations(analysis->run.fontFace);
+-    glyph_bitmap.emsize = analysis->run.fontEmSize;
+-    if (analysis->flags & RUNANALYSIS_USE_TRANSFORM)
+-        glyph_bitmap.m = &analysis->m;
++    glyphrunanalysis_init_glyph_bitmap(analysis, &glyph_bitmap, &m);
+ 
+     for (i = 0; i < analysis->run.glyphCount; i++) {
+         RECT *bbox = &glyph_bitmap.bbox;
+         UINT32 bitmap_size;
+ 
+-        glyph_bitmap.glyph = analysis->run.glyphIndices[i];
++        glyphrunanalysis_set_glyph(analysis, i, &glyph_bitmap, &origin);
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
+@@ -5868,7 +5944,7 @@
+         if (bitmap_size > analysis->max_glyph_bitmap_size)
+             analysis->max_glyph_bitmap_size = bitmap_size;
+ 
+-        OffsetRect(bbox, floorf(analysis->origins[i].x), floorf(analysis->origins[i].y));
++        OffsetRect(bbox, origin.x, origin.y);
+         UnionRect(&analysis->bounds, &analysis->bounds, bbox);
+     }
+ 
+@@ -5908,13 +5984,20 @@
+             runbounds->left - bounds->left;
+ }
+ 
++/* Coverage of two glyphs which share a pixel. */
++static inline BYTE blend_coverage(BYTE a, BYTE b)
++{
++    return a + b - (a * b + 127) / 255;
++}
++
+ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
+ {
+     static const BYTE masks[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
+     struct dwrite_fontface *fontface = unsafe_impl_from_IDWriteFontFace(analysis->run.fontFace);
+     struct dwrite_glyphbitmap glyph_bitmap;
+-    D2D_POINT_2F origin;
++    DWRITE_MATRIX m;
+     UINT32 i, size;
++    POINT origin;
+     RECT *bbox;
+ 
+     size = (analysis->bounds.right - analysis->bounds.left)*(analysis->bounds.bottom - analysis->bounds.top);
+@@ -5927,13 +6010,7 @@
+         return E_OUTOFMEMORY;
+     }
+ 
+-    origin.x = origin.y = 0.0f;
+-
+-    memset(&glyph_bitmap, 0, sizeof(glyph_bitmap));
+-    glyph_bitmap.simulations = fontface->simulations;
+-    glyph_bitmap.emsize = analysis->run.fontEmSize;
+-    if (analysis->flags & RUNANALYSIS_USE_TRANSFORM)
+-        glyph_bitmap.m = &analysis->m;
++    glyphrunanalysis_init_glyph_bitmap(analysis, &glyph_bitmap, &m);
+     if (!(glyph_bitmap.buf = malloc(analysis->max_glyph_bitmap_size)))
+         return E_OUTOFMEMORY;
+ 
+@@ -5946,7 +6023,7 @@
+         unsigned int is_1bpp;
+         RECT clipped;
+ 
+-        glyph_bitmap.glyph = analysis->run.glyphIndices[i];
++        glyphrunanalysis_set_glyph(analysis, i, &glyph_bitmap, &origin);
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         if (IsRectEmpty(bbox))
+@@ -5964,7 +6041,7 @@
+             continue;
+         }
+ 
+-        OffsetRect(bbox, floorf(analysis->origins[i].x), floorf(analysis->origins[i].y));
++        OffsetRect(bbox, origin.x, origin.y);
+ 
+         /* blit to analysis bitmap */
+         clipped = *bbox;
+@@ -6003,7 +6080,7 @@
+             if (analysis->texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1) {
+                 for (y = 0; y < height; y++) {
+                     for (x = 0; x < width; x++)
+-                        dst[3*x] = dst[3*x+1] = dst[3*x+2] = src[x] | dst[3*x];
++                        dst[3*x] = dst[3*x+1] = dst[3*x+2] = blend_coverage(src[x], dst[3*x]);
+                     src += glyph_bitmap.pitch;
+                     dst += (analysis->bounds.right - analysis->bounds.left) * 3;
+                 }
+@@ -6011,7 +6088,7 @@
+             else {
+                 for (y = 0; y < height; y++) {
+                     for (x = 0; x < width; x++)
+-                        dst[x] |= src[x];
++                        dst[x] = blend_coverage(src[x], dst[x]);
+                     src += glyph_bitmap.pitch;
+                     dst += analysis->bounds.right - analysis->bounds.left;
+                 }
+diff --git a/dlls/dwrite/freetype.c b/dlls/dwrite/freetype.c
+--- a/dlls/dwrite/freetype.c
++++ b/dlls/dwrite/freetype.c
+@@ -85,6 +85,7 @@
+ MAKE_FUNCPTR(FT_Outline_New);
+ MAKE_FUNCPTR(FT_Outline_Transform);
+ MAKE_FUNCPTR(FT_Outline_Translate);
++MAKE_FUNCPTR(FT_Set_Char_Size);
+ MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
+ #undef MAKE_FUNCPTR
+ 
+@@ -107,6 +108,24 @@
+     return size;
+ }
+ 
++/* Fractional size, without rounding to whole pixels. */
++static FT_Size freetype_set_face_char_size(FT_Face face, float emsize)
++{
++    FT_Size size;
++
++    if (pFT_New_Size(face, &size)) return NULL;
++
++    pFT_Activate_Size(size);
++
++    if (pFT_Set_Char_Size(face, emsize * 64.0f + 0.5f, 0, 72, 72))
++    {
++        pFT_Done_Size(size);
++        return NULL;
++    }
++
++    return size;
++}
++
+ static BOOL freetype_glyph_has_contours(FT_Face face)
+ {
+     return face->glyph->format == FT_GLYPH_FORMAT_OUTLINE && face->glyph->outline.n_contours;
+@@ -151,6 +170,7 @@
+     LOAD_FUNCPTR(FT_Outline_New)
+     LOAD_FUNCPTR(FT_Outline_Transform)
+     LOAD_FUNCPTR(FT_Outline_Translate)
++    LOAD_FUNCPTR(FT_Set_Char_Size)
+     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
+ #undef LOAD_FUNCPTR
+ 
+@@ -444,12 +464,19 @@
+ {
+     struct get_glyph_outline_params *params = args;
+     FT_Face face = FaceFromObject(params->object);
++    unsigned int i, em = face->units_per_EM;
++    float scale = 1.0f;
+     FT_Size size;
+ 
+-    if (!(size = freetype_set_face_size(face, params->emsize)))
++    /* Outlines are not grid fitted, and are usually scaled by the application: get them with the full precision of
++     * the font instead of the precision of 1/64 of a pixel for the requested size. */
++    if (FT_IS_SCALABLE(face) && em) scale = params->emsize / em;
++    else em = params->emsize;
++
++    if (!(size = freetype_set_face_size(face, em)))
+         return STATUS_UNSUCCESSFUL;
+ 
+-    if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_BITMAP))
++    if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING))
+     {
+         FT_Outline *ft_outline = &face->glyph->outline;
+         FT_Matrix m;
+@@ -457,7 +484,7 @@
+         if (params->outline->points.values)
+         {
+             if (params->simulations & DWRITE_FONT_SIMULATIONS_BOLD)
+-                embolden_glyph_outline(ft_outline, params->emsize);
++                embolden_glyph_outline(ft_outline, em);
+ 
+             m.xx = 1 << 16;
+             m.xy = params->simulations & DWRITE_FONT_SIMULATIONS_OBLIQUE ? (1 << 16) / 3 : 0;
+@@ -467,6 +494,11 @@
+             pFT_Outline_Transform(ft_outline, &m);
+ 
+             decompose_outline(ft_outline, params->outline);
++            for (i = 0; i < params->outline->points.count; ++i)
++            {
++                params->outline->points.values[i].x *= scale;
++                params->outline->points.values[i].y *= scale;
++            }
+         }
+         else
+         {
+@@ -528,6 +560,34 @@
+     return TRUE;
+ }
+ 
++/* Glyph for the smooth rendering modes: the outline is not grid fitted, and is placed at the given offset in the pixel. */
++static FT_Glyph freetype_get_smooth_glyph(FT_Face face, unsigned int index, unsigned int simulations,
++        const MATRIX_2X2 *transform, float emsize, float offset_x, float offset_y)
++{
++    FT_Glyph glyph = NULL;
++    FT_Vector delta;
++    FT_Matrix m;
++    FT_Size size;
++
++    if (!FT_IS_SCALABLE(face) || !(size = freetype_set_face_char_size(face, emsize)))
++        return NULL;
++
++    if (!pFT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING)
++            && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE && !pFT_Get_Glyph(face->glyph, &glyph))
++    {
++        if (simulations & DWRITE_FONT_SIMULATIONS_BOLD)
++            embolden_glyph(glyph, emsize);
++
++        get_glyph_transform(simulations, transform, &m);
++        delta.x = offset_x * 64.0f;
++        delta.y = -offset_y * 64.0f;
++        pFT_Glyph_Transform(glyph, &m, &delta);
++    }
++
++    pFT_Done_Size(size);
++    return glyph;
++}
++
+ static NTSTATUS get_glyph_bbox(void *args)
+ {
+     struct get_glyph_bbox_params *params = args;
+@@ -540,6 +600,15 @@
+ 
+     SetRectEmpty(params->bbox);
+ 
++    if (params->smooth && (glyph = freetype_get_smooth_glyph(face, params->glyph, params->simulations, &params->m,
++            params->emsize, params->offset_x, params->offset_y)))
++    {
++        pFT_Glyph_Get_CBox(glyph, FT_GLYPH_BBOX_PIXELS, &bbox);
++        pFT_Done_Glyph(glyph);
++        SetRect(params->bbox, bbox.xMin, -bbox.yMax, bbox.xMax, -bbox.yMin);
++        return STATUS_SUCCESS;
++    }
++
+     if (!(size = freetype_set_face_size(face, params->emsize)))
+         return STATUS_UNSUCCESSFUL;
+ 
+@@ -681,6 +750,14 @@
+ 
+     *params->is_1bpp = 0;
+ 
++    if (params->smooth && (glyph = freetype_get_smooth_glyph(face, params->glyph, params->simulations, &params->m,
++            params->emsize, params->offset_x, params->offset_y)))
++    {
++        ret = freetype_get_aa_glyph_bitmap(params, glyph);
++        pFT_Done_Glyph(glyph);
++        return ret;
++    }
++
+     if (!(size = freetype_set_face_size(face, params->emsize)))
+         return STATUS_UNSUCCESSFUL;
+ 
+@@ -953,6 +1030,8 @@
+         ULONG glyph;
+         float emsize;
+         MATRIX_2X2 m;
++        ULONG smooth;
++        float offset_x, offset_y;
+         PTR32 bbox;
+     } const *params32 = args;
+     struct get_glyph_bbox_params params =
+@@ -962,6 +1041,9 @@
+         params32->glyph,
+         params32->emsize,
+         params32->m,
++        params32->smooth,
++        params32->offset_x,
++        params32->offset_y,
+         ULongToPtr(params32->bbox),
+     };
+ 
+@@ -978,6 +1060,8 @@
+         ULONG mode;
+         float emsize;
+         MATRIX_2X2 m;
++        ULONG smooth;
++        float offset_x, offset_y;
+         RECT bbox;
+         int pitch;
+         PTR32 bitmap;
+@@ -991,6 +1075,9 @@
+         params32->mode,
+         params32->emsize,
+         params32->m,
++        params32->smooth,
++        params32->offset_x,
++        params32->offset_y,
+         params32->bbox,
+         params32->pitch,
+         ULongToPtr(params32->bitmap),
+diff --git a/dlls/dwrite/unixlib.h b/dlls/dwrite/unixlib.h
+--- a/dlls/dwrite/unixlib.h
++++ b/dlls/dwrite/unixlib.h
+@@ -68,6 +68,8 @@
+     unsigned int glyph;
+     float emsize;
+     MATRIX_2X2 m;
++    unsigned int smooth;
++    float offset_x, offset_y;
+     RECT *bbox;
+ };
+ 
+@@ -79,6 +81,8 @@
+     unsigned int mode;
+     float emsize;
+     MATRIX_2X2 m;
++    unsigned int smooth;
++    float offset_x, offset_y;
+     RECT bbox;
+     int pitch;
+     BYTE *bitmap;

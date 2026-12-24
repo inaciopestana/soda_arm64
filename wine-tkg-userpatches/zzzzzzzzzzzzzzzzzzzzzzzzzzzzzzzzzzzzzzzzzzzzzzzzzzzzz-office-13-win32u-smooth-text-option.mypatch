@@ -1,0 +1,71 @@
+win32u: HKCU\Software\Wine\Fonts SmoothText=Y for smooth GDI text.
+
+Menus and edit boxes of Office are drawn with GDI, with grid fitted subpixel text (color fringes) next to the smooth text
+of Direct2D. With the option they are antialiased in shades of their color, without grid fitting. Off by default.
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -281,6 +281,30 @@
+     return (FT_Fixed)((int)f.value << 16 | (unsigned int)f.fract);
+ }
+ 
++/* HKCU\\Software\\Wine\\Fonts, SmoothText=Y: text is antialiased in both directions with shades of its color, and is
++ * not grid fitted. The default is subpixel rendering of grid fitted text, as in old versions of Windows. */
++static BOOL is_smooth_text_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        char buffer[256];
++        KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
++        HKEY key;
++
++        enabled = FALSE;
++        if ((key = reg_open_hkcu_key( "Software\\Wine\\Fonts" )))
++        {
++            if (query_reg_ascii_value( key, "SmoothText", info, sizeof(buffer) ) && info->Type == REG_SZ)
++                enabled = *(const WCHAR *)info->Data == 'Y' || *(const WCHAR *)info->Data == 'y';
++            NtClose( key );
++        }
++        TRACE( "smooth text is %senabled\n", enabled ? "" : "not " );
++    }
++    return enabled;
++}
++
+ static BOOL is_hinting_enabled(void)
+ {
+     static int enabled = -1;
+@@ -2149,6 +2173,9 @@
+  */
+ static UINT freetype_get_aa_flags( struct gdi_font *font, UINT aa_flags, BOOL antialias_fakes )
+ {
++    if (aa_flags != GGO_BITMAP && is_smooth_text_enabled() && FT_IS_SCALABLE( get_ft_face( font ) ))
++        return GGO_GRAY4_BITMAP;
++
+     /* fixup the antialiasing flags for that font */
+     switch (aa_flags)
+     {
+@@ -3128,7 +3155,7 @@
+     case GGO_GRAY4_BITMAP:
+     case GGO_GRAY8_BITMAP:
+     case WINE_GGO_GRAY16_BITMAP:
+-        load_flags |= FT_LOAD_TARGET_NORMAL;
++        load_flags |= is_smooth_text_enabled() ? FT_LOAD_NO_HINTING : FT_LOAD_TARGET_NORMAL;
+         break;
+     case WINE_GGO_HRGB_BITMAP:
+     case WINE_GGO_HBGR_BITMAP:
+@@ -3200,6 +3227,12 @@
+     format &= ~GGO_UNHINTED;
+ 
+     metrics = ft_face->glyph->metrics;
++    /* The advance is not grid fitted either, compute_metrics() would always make it larger. */
++    if (load_flags & FT_LOAD_NO_HINTING && is_smooth_text_enabled())
++    {
++        metrics.horiAdvance = (metrics.horiAdvance + 32) & -64;
++        metrics.vertAdvance = (metrics.vertAdvance + 32) & -64;
++    }
+     if(font->fake_bold) {
+         if (!get_bold_glyph_outline(ft_face->glyph, font->ppem, &metrics) && metrics.width)
+             metrics.width += 1 << 6;

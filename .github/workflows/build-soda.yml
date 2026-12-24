@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       quick_dlls:
-        description: 'aarch64 only: build, then publish only the windows.ui, wined3d, ntdll, d2d1, netprofm, dxgi and winex11 binaries (skips packaging and runtime checks)'
+        description: 'aarch64 only: build, then publish only the windows.ui, wined3d, ntdll, d2d1, netprofm, dxgi, dwrite, win32u and winex11 binaries (skips packaging and runtime checks)'
         required: false
         type: boolean
         default: false
@@ -4264,7 +4264,7 @@ jobs:
           out="/tmp/quick/$COMPONENT_NAME-windows-ui"
           strip_tool="$(command -v llvm-objcopy || true)"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll netprofm.dll dxgi.dll; do
+            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll netprofm.dll dxgi.dll dwrite.dll; do
               src="$files/lib/wine/$arch/$dll"
               test -f "$src"
               install -Dm755 "$src" "$out/lib/wine/$arch/$dll"
@@ -4275,10 +4275,12 @@ jobs:
           test -f "$src"
           install -Dm755 "$src" "$out/lib/wine/aarch64-unix/winex11.so"
           if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/winex11.so" || true; fi
-          src="$files/lib/wine/aarch64-unix/ntdll.so"
-          test -f "$src"
-          install -Dm755 "$src" "$out/lib/wine/aarch64-unix/ntdll.so"
-          if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/ntdll.so" || true; fi
+          for so in ntdll.so win32u.so dwrite.so; do
+            src="$files/lib/wine/aarch64-unix/$so"
+            test -f "$src"
+            install -Dm755 "$src" "$out/lib/wine/aarch64-unix/$so"
+            if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/$so" || true; fi
+          done
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
           # usage: bash install.sh [runner dir]
@@ -4293,7 +4295,7 @@ jobs:
           fi
           echo "runner: $runner"
           for arch in aarch64-windows x86_64-windows i386-windows; do
-            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll netprofm.dll dxgi.dll; do
+            for dll in windows.ui.dll wined3d.dll ntdll.dll d2d1.dll netprofm.dll dxgi.dll dwrite.dll; do
               dst="$runner/lib/wine/$arch/$dll"
               test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
               test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
@@ -4306,11 +4308,13 @@ jobs:
           test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
           cp -f "$here/lib/wine/aarch64-unix/winex11.so" "$dst"
           echo "ok aarch64-unix winex11.so"
-          dst="$runner/lib/wine/aarch64-unix/ntdll.so"
-          test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
-          test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
-          cp -f "$here/lib/wine/aarch64-unix/ntdll.so" "$dst"
-          echo "ok aarch64-unix ntdll.so"
+          for so in ntdll.so win32u.so dwrite.so; do
+            dst="$runner/lib/wine/aarch64-unix/$so"
+            test -f "$dst" || { echo "missing $dst" >&2; exit 1; }
+            test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
+            cp -f "$here/lib/wine/aarch64-unix/$so" "$dst"
+            echo "ok aarch64-unix $so"
+          done
           EOS
           sed -i 's/^          //' "$out/install.sh"
           ls -la "$out"/lib/wine/*/windows.ui.dll "$out"/lib/wine/*/wined3d.dll "$out"/lib/wine/*/ntdll.dll "$out"/lib/wine/*/d2d1.dll
