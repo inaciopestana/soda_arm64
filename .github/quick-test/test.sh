@@ -10,10 +10,8 @@ wm() { pkill -x xfwm4; sleep 1; xfconf-query -c xfwm4 -p /general/use_compositin
 wm false off
 timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
 xsetroot -solid '#3060a0'
-echo "===== before"; bash "$here/ring.sh" before "$q/out" "$r/bin/wine"; "$r/bin/wineserver" -k; "$r/bin/wineserver" -w
+for m in "" noact; do echo "===== before $m"; bash "$here/drag.sh" "before$m" "$q/out" "$r/bin/wine" $m; done; "$r/bin/wineserver" -k; "$r/bin/wineserver" -w
 ( cd "$q/new" && find lib -type f ) | while read -r f; do cp "$q/new/$f" "$r/$f"; done; echo "new files in place"
 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
-echo "===== after"; bash "$here/ring.sh" after "$q/out" "$r/bin/wine"; "$r/bin/wineserver" -k; "$r/bin/wineserver" -w
-wm true on
-echo "===== after, with a compositor"; bash "$here/ring.sh" comp "$q/out" "$r/bin/wine"; "$r/bin/wineserver" -k
-pkill -x xfwm4; exit 0
+for m in "" noact; do echo "===== after $m"; bash "$here/drag.sh" "after$m" "$q/out" "$r/bin/wine" $m; done
+bash "$here/ring.sh" ring "$q/out" "$r/bin/wine"; "$r/bin/wineserver" -k; pkill -x xfwm4; exit 0

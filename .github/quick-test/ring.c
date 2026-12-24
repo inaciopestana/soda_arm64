@@ -6,7 +6,7 @@ static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l)
   if (m == WM_ERASEBKGND) { RECT r; GetClientRect(h, &r); FillRect((HDC)w, &r, (HBRUSH)GetStockObject(GetPropW(h, L"white") ? WHITE_BRUSH : LTGRAY_BRUSH)); return 1; } return DefWindowProcW(h, m, w, l); }
 static void pump(int ms) { DWORD e = GetTickCount() + ms; MSG m; while ((int)(e - GetTickCount()) > 0) { while (PeekMessageW(&m, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } }
 static HWND border[4], main_wnd;
-static int clicks;
+static int clicks, noact;
 static void place(int i, HWND after, RECT r);
 /* like Office: the shadow windows are the handles for resizing, and they follow the main window */
 static LRESULT CALLBACK bp(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -14,7 +14,8 @@ static LRESULT CALLBACK bp(HWND h, UINT m, WPARAM w, LPARAM l)
     static const int hit[4] = {HTTOP, HTBOTTOM, HTLEFT, HTRIGHT}; int i;
     for (i = 0; i < 4 && border[i] != h; i++);
     if (m == WM_NCHITTEST && i < 4) return hit[i];
-    if (m == WM_NCLBUTTONDOWN) { clicks++; printf("GRIP %d\n", (int)w); fflush(stdout); return SendMessageW(main_wnd, m, w, l); }
+    if (m == WM_MOUSEACTIVATE && noact) return MA_NOACTIVATE;
+    if (m == WM_NCLBUTTONDOWN) { clicks++; LRESULT z; DWORD t = GetTickCount(); printf("GRIP %d\n", (int)w); fflush(stdout); z = SendMessageW(main_wnd, m, w, l); printf("GRIP END %d ms\n", (int)(GetTickCount() - t)); fflush(stdout); return z; }
     return DefWindowProcW(h, m, w, l);
 }
 static LRESULT CALLBACK mp(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -34,7 +35,7 @@ static void place(int i, HWND after, RECT r)
 }
 int main(int argc, char **argv)
 {
-    WNDCLASSW c = {0}; HWND m, s; RECT r = {200, 150, 700, 500}; int i, secs = argc > 1 ? atoi(argv[1]) : 40;
+    WNDCLASSW c = {0}; HWND m, s; RECT r = {200, 150, 700, 500}; int i, secs = argc > 1 ? atoi(argv[1]) : 40; noact = argc > 2;
     c.lpfnWndProc = mp; c.hInstance = GetModuleHandleW(0); c.lpszClassName = L"PPTFrameClass"; c.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW); RegisterClassW(&c);
     c.lpfnWndProc = bp; c.lpszClassName = L"MSO_BORDEREFFECT_WINDOW_CLASS"; RegisterClassW(&c); c.lpfnWndProc = wp; c.lpszClassName = L"screenClass"; RegisterClassW(&c);
     m = main_wnd = CreateWindowExW(0, L"PPTFrameClass", L"main", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top, 0, 0, c.hInstance, 0);
