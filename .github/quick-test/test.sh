@@ -11,9 +11,8 @@ xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false; xfwm4 --c
 timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
 xsetroot -solid '#3060a0' 2>/dev/null
 tests() {
-  echo "===== $1: scene"; for i in 1 2; do timeout 120 "$r/bin/wine" "$here/scene.exe" "Z:$q/out/scene-$1.ppm" 100 2>/dev/null; done
-  WINE_D2D_NO_AA=1 WINE_DWRITE_GRID_FIT=1 timeout 120 "$r/bin/wine" "$here/scene.exe" "Z:$q/out/scene-$1-off.ppm" 100 2>/dev/null
-  for f in "$q"/out/*.ppm; do convert "$f" "${f%.ppm}.png"; rm "$f"; done
+  echo "===== $1: time, best of 5 (1 text, 2 shapes, 4 a photo made smaller)"
+  for p in 1 2 4 7; do echo "part $p: $(for i in 1 2 3 4 5; do timeout 120 "$r/bin/wine" "$here/scene.exe" "Z:$q/out/scene-$1.ppm" 200 0 $p 2>/dev/null; done | grep frame | sort -n | head -1 | tr -d '\r')"; done
   timeout 60 "$r/bin/wine" "$here/menu.exe" "Z:$q/out/menu-$1.ppm" 2>/dev/null | head -2
   "$r/bin/wine" reg add 'HKCU\Software\Wine\Fonts' /v SmoothText /d Y /f >/dev/null 2>&1
   timeout 60 "$r/bin/wine" "$here/menu.exe" "Z:$q/out/menu-$1-smooth.ppm" 2>/dev/null | head -1
