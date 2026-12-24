@@ -6,7 +6,7 @@ the windows of every other program, as a black frame when there is no compositin
 
 They are now raised only while the window that they surround is the active one (_NET_ACTIVE_WINDOW) and go to the
 bottom of the X stack otherwise. Without a compositing manager their X windows are InputOnly: nothing is drawn, and
-the mouse can still grab them. This replaces the restacking added for full-screen windows.
+the mouse can still grab them. They never go to the window manager nor take the focus. This replaces the restacking added for full-screen windows.
 
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
@@ -22,6 +22,23 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
      {
          Window window = get_x11_surface(previous)->window;
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -1515,6 +1515,14 @@
+     struct x11drv_win_data *data;
+     BOOL flush = FALSE;
+ 
++    if ((data = get_win_data( hwnd )))
++    {
++        /* the X focus stays in the window that the shadow windows of Office surround */
++        BOOL office_border = data->office_border;
++        release_win_data( data );
++        if (office_border) return;
++    }
++
+     if (!is_virtual_desktop())
+     {
+         set_net_active_window( hwnd, previous );
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
 @@ -469,8 +469,13 @@
@@ -101,7 +118,16 @@ the mouse can still grab them. This replaces the restacking added for full-scree
  /***********************************************************************
   *		is_window_managed
   *
-@@ -609,6 +668,7 @@
+@@ -499,6 +558,8 @@
+     /* child windows are not managed */
+     style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
++    /* the window manager would put a frame around the shadow windows of Office */
++    if ((style & WS_POPUP) && (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) && is_office_border( hwnd )) return FALSE;
+     /* activated windows are managed */
+     if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
+     if (hwnd == get_active_window()) return TRUE;
+@@ -609,6 +670,7 @@
      if (!(ex_style & WS_EX_TRANSPARENT)) attr->event_mask |= (PointerMotionMask | ButtonPressMask |
                                                                ButtonReleaseMask | EnterWindowMask);
  
@@ -109,7 +135,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      return (CWSaveUnder | CWColormap | CWBorderPixel | CWBackPixel |
              CWEventMask | CWBitGravity | CWBackingStore);
  }
-@@ -2454,6 +2514,9 @@
+@@ -2454,6 +2516,9 @@
      current_hwnd = hwnd_from_window( data->display, value );
      pending_hwnd = hwnd_from_window( data->display, *pending );
  
@@ -119,7 +145,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      received = wine_dbg_sprintf( "_NET_ACTIVE_WINDOW %p/%lx serial %lu time %lu", current_hwnd, value, serial, time );
      expected = *expect_serial ? wine_dbg_sprintf( ", expected %p/%lx serial %lu", pending_hwnd, *pending, *expect_serial ) : "";
      if (!handle_state_change( serial, expect_serial, sizeof(value), &value, desired, pending,
-@@ -2651,7 +2714,7 @@
+@@ -2651,7 +2716,7 @@
              HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
              if (parent && parent != NtUserGetDesktopWindow()) above = FALSE;
          }
@@ -128,7 +154,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
          /* should use stack_mode Below but most window managers don't get it right */
          /* and Above with a sibling doesn't work so well either, so we ignore it */
      }
-@@ -2668,6 +2731,7 @@
+@@ -2668,6 +2733,7 @@
                                          window_rect.top - old_rects->window.top );
  
      window_set_config( data, get_window_screen_rect( data, new_rect ), above );
@@ -136,7 +162,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
  }
  
  
-@@ -2971,6 +3035,13 @@
+@@ -2971,6 +3037,13 @@
          data->whole_colormap = XCreateColormap( data->display, root_window, data->vis.visual, AllocNone );
  
      data->managed = is_window_managed( data->hwnd, SWP_NOACTIVATE, FALSE );
@@ -150,7 +176,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      mask = get_window_attributes( data, &attr ) | CWOverrideRedirect;
      attr.override_redirect = !data->managed;
  
-@@ -2981,9 +3052,10 @@
+@@ -2981,9 +3054,10 @@
  
      rect = get_window_screen_rect( data, data->rects.visible );
      pos = virtual_screen_to_root( rect.left, rect.top );
@@ -164,7 +190,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      if (!data->whole_window) goto done;
      set_wine_allow_flip( data->whole_window, 0 );
  
-@@ -3050,6 +3122,8 @@
+@@ -3050,6 +3124,8 @@
      data->whole_window = data->client_window = 0;
      data->whole_colormap = 0;
      data->managed = FALSE;
@@ -173,7 +199,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
  
      memset( &data->desired_state, 0, sizeof(data->desired_state) );
      memset( &data->pending_state, 0, sizeof(data->pending_state) );
-@@ -3096,6 +3170,7 @@
+@@ -3096,6 +3172,7 @@
      BOOL same_visual = (data->vis.visualid == vis->visualid);
      Window client_window = data->client_window;
  
@@ -181,7 +207,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
      if (!data->use_alpha == !use_alpha && same_visual) return;
      data->use_alpha = use_alpha;
  
-@@ -3604,6 +3679,12 @@
+@@ -3604,6 +3681,12 @@
      {
          escape.drawable = data->whole_window;
          escape.visual = data->vis;
@@ -194,7 +220,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
  
          if ((emulated_mode_offset = data->rects.window.left - data->rects.visible.left) > 0)
              OffsetRect( &escape.dc_rect, emulated_mode_offset, 0 );
-@@ -4148,34 +4229,6 @@
+@@ -4148,34 +4231,6 @@
  }
  
  
@@ -229,7 +255,7 @@ the mouse can still grab them. This replaces the restacking added for full-scree
  /***********************************************************************
   *		WindowPosChanged   (X11DRV.@)
   */
-@@ -4339,7 +4392,12 @@
+@@ -4339,7 +4394,12 @@
      XFlush( data->display );  /* make sure changes are done before we start painting again */
      release_win_data( data );
  
