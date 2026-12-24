@@ -1,0 +1,221 @@
+dxgi: frame latency waitable object for Direct3D 10/11 swapchains (white PowerPoint slide show).
+
+PowerPoint creates the swapchain of the slide show with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+and calls IDXGISwapChain2::SetMaximumFrameLatency(1). It was a stub which returned E_NOTIMPL, so PowerPoint
+released the swapchain and created another one on every repaint, without ever presenting a frame: the slide
+show stayed white. Implemented like the Direct3D 12 swapchains already do, following dlls/dxgi/tests.
+
+diff --git a/dlls/dxgi/device.c b/dlls/dxgi/device.c
+--- a/dlls/dxgi/device.c
++++ b/dlls/dxgi/device.c
+@@ -469,6 +469,13 @@
+         return hr;
+     }
+ 
++    if (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
++            && FAILED(hr = d3d11_swapchain_init_frame_latency(object)))
++    {
++        IDXGISwapChain4_Release(&object->IDXGISwapChain4_iface);
++        return hr;
++    }
++
+     TRACE("Created swapchain %p.\n", object);
+ 
+     *swapchain = (IDXGISwapChain1 *)&object->IDXGISwapChain4_iface;
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -184,10 +184,15 @@
+     IDXGIOutput *target;
+     LONG present_count;
+     LONG in_set_fullscreen_state;
++
++    /* Only for swapchains created with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT. */
++    HANDLE frame_latency_semaphore;
++    LONG frame_latency;
+ };
+ 
+ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
+         struct wined3d_swapchain_desc *desc);
++HRESULT d3d11_swapchain_init_frame_latency(struct d3d11_swapchain *swapchain);
+ 
+ HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
+         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -416,6 +416,25 @@
+     return hr;
+ }
+ 
++/* Lets the application start another frame: it waits on the frame latency waitable object once per
++ * frame. Every present releases the semaphore, even if the application did not wait. */
++static void d3d11_swapchain_release_frame(struct d3d11_swapchain *swapchain)
++{
++    if (swapchain->frame_latency_semaphore && !ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL))
++        ERR("Failed to release frame latency semaphore, last error %lu.\n", GetLastError());
++}
++
++HRESULT d3d11_swapchain_init_frame_latency(struct d3d11_swapchain *swapchain)
++{
++    swapchain->frame_latency = 1;
++    if (!(swapchain->frame_latency_semaphore = CreateSemaphoreW(NULL, swapchain->frame_latency, LONG_MAX, NULL)))
++    {
++        WARN("Failed to create frame latency semaphore, last error %lu.\n", GetLastError());
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++    return S_OK;
++}
++
+ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         unsigned int sync_interval, unsigned int flags, const DXGI_PRESENT_PARAMETERS *parameters)
+ {
+@@ -428,7 +447,11 @@
+     }
+ 
+     if (IsIconic(d3d11_swapchain_get_hwnd(swapchain)))
++    {
++        if (!(flags & DXGI_PRESENT_TEST))
++            d3d11_swapchain_release_frame(swapchain);
+         return DXGI_STATUS_OCCLUDED;
++    }
+ 
+     if (flags & ~(DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING))
+         FIXME("Unimplemented flags %#x.\n", flags);
+@@ -444,6 +467,9 @@
+     if (SUCCEEDED(hr) && SUCCEEDED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain,
+             NULL, NULL, NULL, sync_interval, 0)))
+         InterlockedIncrement(&swapchain->present_count);
++    /* wined3d_swapchain_present() itself blocks when the worker thread is too many frames behind,
++     * so the next frame may start as soon as it returns. */
++    d3d11_swapchain_release_frame(swapchain);
+     return hr;
+ }
+ 
+@@ -625,6 +651,8 @@
+     desc->Windowed = wined3d_desc.windowed;
+     desc->SwapEffect = dxgi_swap_effect_from_wined3d(wined3d_desc.swap_effect);
+     desc->Flags = dxgi_swapchain_flags_from_wined3d(wined3d_desc.flags);
++    if (swapchain->frame_latency_semaphore)
++        desc->Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+ 
+     return S_OK;
+ }
+@@ -645,7 +673,7 @@
+     TRACE("iface %p, buffer_count %u, width %u, height %u, format %s, flags %#x.\n",
+             iface, buffer_count, width, height, debug_dxgi_format(format), flags);
+ 
+-    if (flags)
++    if (flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+         FIXME("Ignoring flags %#x.\n", flags);
+ 
+     wined3d_mutex_lock();
+@@ -759,6 +787,8 @@
+     desc->SwapEffect = dxgi_swap_effect_from_wined3d(wined3d_desc.swap_effect);
+     desc->AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+     desc->Flags = dxgi_swapchain_flags_from_wined3d(wined3d_desc.flags);
++    if (swapchain->frame_latency_semaphore)
++        desc->Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+ 
+     return S_OK;
+ }
+@@ -897,23 +927,71 @@
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_SetMaximumFrameLatency(IDXGISwapChain4 *iface, UINT max_latency)
+ {
+-    FIXME("iface %p, max_latency %u stub!\n", iface, max_latency);
++    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
++    UINT previous;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, max_latency %u.\n", iface, max_latency);
++
++    if (!swapchain->frame_latency_semaphore)
++    {
++        WARN("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT not set for swapchain %p.\n", iface);
++        return DXGI_ERROR_INVALID_CALL;
++    }
++
++    if (!max_latency)
++    {
++        WARN("Invalid maximum frame latency %u.\n", max_latency);
++        return DXGI_ERROR_INVALID_CALL;
++    }
++
++    /* Lowering the maximum latency does not affect the semaphore. */
++    previous = InterlockedExchange(&swapchain->frame_latency, max_latency);
++    if (max_latency > previous && !ReleaseSemaphore(swapchain->frame_latency_semaphore, max_latency - previous, NULL))
++    {
++        ERR("Failed to release frame latency semaphore, last error %lu.\n", GetLastError());
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetMaximumFrameLatency(IDXGISwapChain4 *iface, UINT *max_latency)
+ {
+-    FIXME("iface %p, max_latency %p stub!\n", iface, max_latency);
++    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, max_latency %p.\n", iface, max_latency);
++
++    if (!swapchain->frame_latency_semaphore)
++    {
++        WARN("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT not set for swapchain %p.\n", iface);
++        return DXGI_ERROR_INVALID_CALL;
++    }
++
++    *max_latency = swapchain->frame_latency;
++    return S_OK;
+ }
+ 
+ static HANDLE STDMETHODCALLTYPE d3d11_swapchain_GetFrameLatencyWaitableObject(IDXGISwapChain4 *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
++    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
++    HANDLE dup;
++
++    TRACE("iface %p.\n", iface);
++
++    if (!swapchain->frame_latency_semaphore)
++    {
++        WARN("DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT not set for swapchain %p.\n", iface);
++        return NULL;
++    }
++
++    if (!DuplicateHandle(GetCurrentProcess(), swapchain->frame_latency_semaphore, GetCurrentProcess(),
++            &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
++    {
++        ERR("Cannot duplicate handle, last error %lu.\n", GetLastError());
++        return NULL;
++    }
+ 
+-    return NULL;
++    return dup;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_SetMatrixTransform(IDXGISwapChain4 *iface,
+@@ -1036,6 +1114,8 @@
+ {
+     struct d3d11_swapchain *swapchain = parent;
+ 
++    if (swapchain->frame_latency_semaphore)
++        CloseHandle(swapchain->frame_latency_semaphore);
+     wined3d_private_store_cleanup(&swapchain->private_store);
+     free(parent);
+ }
+diff --git a/dlls/dxgi/utils.c b/dlls/dxgi/utils.c
+--- a/dlls/dxgi/utils.c
++++ b/dlls/dxgi/utils.c
+@@ -562,6 +562,9 @@
+         wined3d_flags |= WINED3D_SWAPCHAIN_GDI_COMPATIBLE;
+     }
+ 
++    /* Handled by the swapchain itself. */
++    flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++
+     if (flags)
+         FIXME("Unhandled flags %#x.\n", flags);
+ 
