@@ -8,6 +8,8 @@ d2d1: per primitive antialiasing for geometries, strokes and large text; smooth 
 - Bitmap brushes with a rotation were wrong when the bitmap was not square.
 - Bitmaps drawn at less than half of their size are averaged instead of skipping pixels.
 - Dark text gets some contrast, as DirectWrite does.
+- The triangles of a path are made when they are needed (hit tests, aliased drawing) and not whenever it is closed.
+- The transform of a transformed geometry with another one as its source was applied twice in Simplify() and others.
 WINE_D2D_NO_AA=1 restores the old edges.
 
 diff --git a/dlls/d2d1/Makefile.in b/dlls/d2d1/Makefile.in
@@ -1039,7 +1041,16 @@ diff --git a/dlls/d2d1/brush.c b/dlls/d2d1/brush.c
 diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
 --- a/dlls/d2d1/d2d1_private.h
 +++ b/dlls/d2d1/d2d1_private.h
-@@ -1149,4 +1149,24 @@
+@@ -562,6 +562,8 @@
+ 
+     D2D_MATRIX_3X2_F transform;
+ 
++    /* Set by d2d_geometry_resolve(). */
++    LONG resolved;
+     struct
+     {
+         D2D1_POINT_2F *vertices;
+@@ -1149,4 +1151,25 @@
              ellipse->point.x, ellipse->point.y, ellipse->radiusX, ellipse->radiusY);
  }
  
@@ -1052,6 +1063,7 @@ diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
 +        struct d2d_brush *brush, struct d2d_brush *opacity_brush);
 +
 +BOOL d2d_geometry_is_rectangle(const struct d2d_geometry *geometry);
++void d2d_geometry_resolve(const struct d2d_geometry *geometry);
 +
 +void d2d_device_context_get_pixel_clip(const struct d2d_device_context *context, RECT *rect);
 +HRESULT d2d_device_context_draw_mask(struct d2d_device_context *context, const RECT *rect, const BYTE *mask,
@@ -1118,17 +1130,18 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
  
      d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
  }
-@@ -1744,6 +1738,9 @@
+@@ -1744,6 +1738,10 @@
      ID3D11Buffer *ib, *vb;
      HRESULT hr;
  
 +    if (!opacity_brush && d2d_device_context_fill_geometry_aa(render_target, geometry, brush))
 +        return;
++    d2d_geometry_resolve(geometry);
 +
      buffer_desc.Usage = D3D11_USAGE_DEFAULT;
      buffer_desc.CPUAccessFlags = 0;
      buffer_desc.MiscFlags = 0;
-@@ -2124,6 +2121,10 @@
+@@ -2124,6 +2122,10 @@
      ID2D1GeometrySink *sink;
      HRESULT hr;
  
@@ -1139,7 +1152,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
      if (FAILED(hr = ID2D1Factory_CreatePathGeometry(render_target->factory, &geometry)))
      {
          ERR("Failed to create geometry, hr %#lx.\n", hr);
-@@ -2164,26 +2165,42 @@
+@@ -2164,26 +2166,42 @@
      ID2D1PathGeometry_Release(geometry);
  }
  
@@ -1193,7 +1206,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
      HRESULT hr;
  
      if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
-@@ -2205,8 +2222,9 @@
+@@ -2205,8 +2223,9 @@
      m._22 = transform->_22 * scale_y;
      m._32 = transform->_32 * scale_y;
  
@@ -1204,7 +1217,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
              baseline_origin.x, baseline_origin.y, &analysis);
      IDWriteFactory2_Release(dwrite_factory);
      if (FAILED(hr))
-@@ -2215,89 +2233,39 @@
+@@ -2215,89 +2234,39 @@
          return;
      }
  
@@ -1304,7 +1317,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
      free(opacity_values);
      IDWriteGlyphRunAnalysis_Release(analysis);
  }
-@@ -2306,7 +2274,6 @@
+@@ -2306,7 +2275,6 @@
          D2D1_POINT_2F baseline_origin, const DWRITE_GLYPH_RUN *glyph_run,
          const DWRITE_GLYPH_RUN_DESCRIPTION *glyph_run_desc, ID2D1Brush *brush, DWRITE_MEASURING_MODE measuring_mode)
  {
@@ -1312,7 +1325,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
      IDWriteRenderingParams *rendering_params;
      DWRITE_RENDERING_MODE rendering_mode;
      HRESULT hr;
-@@ -2363,15 +2330,6 @@
+@@ -2363,15 +2331,6 @@
      rendering_mode = DWRITE_RENDERING_MODE_DEFAULT;
      switch (context->drawing_state.textAntialiasMode)
      {
@@ -1328,7 +1341,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
          case D2D1_TEXT_ANTIALIAS_MODE_ALIASED:
              rendering_mode = DWRITE_RENDERING_MODE_ALIASED;
              break;
-@@ -2395,7 +2353,7 @@
+@@ -2395,7 +2354,7 @@
          d2d_device_context_draw_glyph_run_outline(context, baseline_origin, glyph_run, brush);
      else
          d2d_device_context_draw_glyph_run_bitmap(context, baseline_origin, glyph_run, brush,
@@ -1337,7 +1350,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
  }
  
  static void STDMETHODCALLTYPE d2d_device_context_DrawGlyphRun(ID2D1DeviceContext6 *iface,
-@@ -5881,13 +5839,15 @@
+@@ -5881,13 +5840,15 @@
      "float4 brush_bitmap(struct brush brush, Texture2D t, SamplerState s, float2 position)\n"
      "{\n"
      "    float3 transform[2];\n"
@@ -1356,7 +1369,7 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
      "\n"
      "    texcoord.x = dot(position.xy, transform[0].xy) + transform[0].z;\n"
      "    texcoord.y = dot(position.xy, transform[1].xy) + transform[1].z;\n"
-@@ -5907,7 +5867,24 @@
+@@ -5907,7 +5868,24 @@
      "    }\n"
      "    if ((arithmetic || color_matrix_mode) && (any(texcoord < 0.0) || any(texcoord >= 1.0)))\n"
      "        return float4(0.0, 0.0, 0.0, 0.0);\n"
@@ -1385,7 +1398,58 @@ diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
 diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
 --- a/dlls/d2d1/geometry.c
 +++ b/dlls/d2d1/geometry.c
-@@ -3362,8 +3362,13 @@
+@@ -3246,10 +3246,23 @@
+     return S_OK;
+ }
+ 
++/* Splits the segments of a path where they cross and makes its triangles. It takes far longer than everything else that
++ * is done with a geometry, and antialiased drawing does not use the triangles: this is done when they are needed. */
++static void d2d_path_geometry_resolve(struct d2d_geometry *geometry)
++{
++    if (!d2d_geometry_intersect_self(geometry) || FAILED(d2d_geometry_resolve_beziers(geometry))
++            || FAILED(d2d_path_geometry_triangulate(geometry)))
++    {
++        WARN("Failed to resolve geometry %p.\n", geometry);
++        free(geometry->fill.bezier_vertices);
++        geometry->fill.bezier_vertices = NULL;
++        geometry->fill.bezier_vertex_count = 0;
++    }
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_geometry_sink_Close(ID2D1GeometrySink *iface)
+ {
+     struct d2d_geometry *geometry = impl_from_ID2D1GeometrySink(iface);
+-    HRESULT hr = E_FAIL;
+ 
+     TRACE("iface %p.\n", iface);
+ 
+@@ -3264,23 +3277,8 @@
+ 
+     geometry->u.path.state = D2D_GEOMETRY_STATE_CLOSED;
+ 
+-    if (!d2d_geometry_intersect_self(geometry))
+-        goto done;
+-    if (FAILED(hr = d2d_geometry_resolve_beziers(geometry)))
+-        goto done;
+-    if (FAILED(hr = d2d_path_geometry_triangulate(geometry)))
+-        goto done;
+-
+-done:
+-    if (FAILED(hr))
+-    {
+-        free(geometry->fill.bezier_vertices);
+-        geometry->fill.bezier_vertices = NULL;
+-        geometry->fill.bezier_vertex_count = 0;
+-        d2d_path_geometry_free_figures(geometry);
+-        d2d_geometry_set_error(geometry, hr);
+-    }
+-    return hr;
++    /* The triangles are made by d2d_geometry_resolve(). */
++    return S_OK;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_geometry_sink_AddLine(ID2D1GeometrySink *iface, D2D1_POINT_2F point)
+@@ -3362,8 +3360,13 @@
  static void STDMETHODCALLTYPE d2d_geometry_sink_AddArc(ID2D1GeometrySink *iface, const D2D1_ARC_SEGMENT *arc)
  {
      struct d2d_geometry *geometry = impl_from_ID2D1GeometrySink(iface);
@@ -1400,7 +1464,7 @@ diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
  
      if (geometry->u.path.state != D2D_GEOMETRY_STATE_FIGURE)
      {
-@@ -3371,13 +3376,70 @@
+@@ -3371,13 +3374,70 @@
          return;
      }
  
@@ -1475,7 +1539,40 @@ diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
  }
  
  static const struct ID2D1GeometrySinkVtbl d2d_geometry_sink_vtbl =
-@@ -5156,6 +5218,11 @@
+@@ -3607,6 +3667,8 @@
+     if (stroke_style)
+         FIXME("Ignoring stroke style %p.\n", stroke_style);
+ 
++    d2d_geometry_resolve(geometry);
++
+     if (!transform)
+         transform = &identity;
+ 
+@@ -3692,6 +3754,7 @@
+         d2d_point_transform(&point, &g_i, point.x, point.y);
+     }
+ 
++    d2d_geometry_resolve(geometry);
+     *contains = !!d2d_path_geometry_point_inside(geometry, &point, FALSE);
+ 
+     TRACE("-> %#x.\n", *contains);
+@@ -4227,6 +4290,7 @@
+         struct d2d_geometry *path_impl = unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)path_geometry);
+         D2D1_TRIANGLE t;
+ 
++        d2d_geometry_resolve(path_impl);
+         for (size_t i = 0; i < path_impl->fill.face_count; ++i)
+         {
+             const struct d2d_face *face = &path_impl->fill.faces[i];
+@@ -4268,6 +4332,7 @@
+         struct d2d_geometry *path_impl = unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)path_geometry);
+         D2D1_TRIANGLE t;
+ 
++        d2d_geometry_resolve(path_impl);
+         for (size_t i = 0; i < path_impl->fill.face_count; ++i)
+         {
+             const struct d2d_face *face = &path_impl->fill.faces[i];
+@@ -5156,6 +5221,11 @@
      d2d_rectangle_geometry_GetRect,
  };
  
@@ -1487,7 +1584,69 @@ diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
  HRESULT d2d_rectangle_geometry_init(struct d2d_geometry *geometry, ID2D1Factory *factory, const D2D1_RECT_F *rect)
  {
      struct d2d_face *f;
-@@ -6016,10 +6083,22 @@
+@@ -5668,7 +5738,7 @@
+ 
+     TRACE("iface %p, transform %p, bounds %p.\n", iface, transform, bounds);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+ 
+@@ -5695,7 +5765,7 @@
+     TRACE("iface %p, point %s, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, contains %p.\n",
+             iface, debug_d2d_point_2f(&point), stroke_width, stroke_style, transform, tolerance, contains);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     stroke_width /= g.m11;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+@@ -5716,7 +5786,7 @@
+     TRACE("iface %p, point %s, transform %p, tolerance %.8e, contains %p.\n",
+             iface, debug_d2d_point_2f(&point), transform, tolerance, contains);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+ 
+@@ -5742,7 +5812,7 @@
+     TRACE("iface %p, option %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, option, transform, tolerance, sink);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+ 
+@@ -5757,7 +5827,7 @@
+ 
+     TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+ 
+@@ -5790,7 +5860,7 @@
+ 
+     TRACE("iface %p, transform %p, tolerance %.8e, area %p.\n", iface, transform, tolerance, area);
+ 
+-    g = geometry->transform;
++    g = geometry->u.transformed.transform;
+     if (transform)
+         d2d_matrix_multiply(&g, transform);
+ 
+@@ -5881,7 +5951,6 @@
+     d2d_geometry_init(geometry, factory, &g, (ID2D1GeometryVtbl *)&d2d_transformed_geometry_vtbl);
+     ID2D1Geometry_AddRef(geometry->u.transformed.src_geometry = src_geometry);
+     geometry->u.transformed.transform = *transform;
+-    geometry->fill = src_impl->fill;
+     geometry->outline = src_impl->outline;
+ }
+ 
+@@ -6016,10 +6085,22 @@
          D2D1_GEOMETRY_SIMPLIFICATION_OPTION option, const D2D1_MATRIX_3X2_F *transform, float tolerance,
          ID2D1SimplifiedGeometrySink *sink)
  {
@@ -1512,3 +1671,44 @@ diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
  }
  
  static HRESULT STDMETHODCALLTYPE d2d_geometry_group_Tessellate(ID2D1GeometryGroup *iface,
+@@ -6266,3 +6347,40 @@
+     assert(iface->lpVtbl == &d2d_geometry_realization_vtbl);
+     return CONTAINING_RECORD(iface, struct d2d_geometry_realization, ID2D1GeometryRealization_iface);
+ }
++
++static CRITICAL_SECTION d2d_geometry_cs;
++static CRITICAL_SECTION_DEBUG d2d_geometry_cs_debug =
++{
++    0, 0, &d2d_geometry_cs,
++    { &d2d_geometry_cs_debug.ProcessLocksList, &d2d_geometry_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": d2d_geometry_cs") }
++};
++static CRITICAL_SECTION d2d_geometry_cs = { &d2d_geometry_cs_debug, -1, 0, 0, 0, 0 };
++
++/* To be called before the fill member is used. Geometries can be shared between threads. */
++void d2d_geometry_resolve(const struct d2d_geometry *iface)
++{
++    struct d2d_geometry *geometry = (struct d2d_geometry *)iface;
++
++    if (ReadAcquire(&geometry->resolved))
++        return;
++
++    EnterCriticalSection(&d2d_geometry_cs);
++    if (!geometry->resolved)
++    {
++        if (geometry->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_path_geometry_vtbl)
++        {
++            if (geometry->u.path.state == D2D_GEOMETRY_STATE_CLOSED)
++                d2d_path_geometry_resolve(geometry);
++        }
++        else if (geometry->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_transformed_geometry_vtbl)
++        {
++            const struct d2d_geometry *src = unsafe_impl_from_ID2D1Geometry(geometry->u.transformed.src_geometry);
++
++            d2d_geometry_resolve(src);
++            geometry->fill = src->fill;
++        }
++        WriteRelease(&geometry->resolved, TRUE);
++    }
++    LeaveCriticalSection(&d2d_geometry_cs);
++}
