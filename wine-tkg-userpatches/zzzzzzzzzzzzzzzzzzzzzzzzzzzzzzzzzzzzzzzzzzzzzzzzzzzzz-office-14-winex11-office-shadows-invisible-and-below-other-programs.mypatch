@@ -6,7 +6,8 @@ the windows of every other program, as a black frame when there is no compositin
 
 They are now raised only while the window that they surround is the active one (_NET_ACTIVE_WINDOW) and go to the
 bottom of the X stack otherwise. Without a compositing manager their X windows are InputOnly: nothing is drawn, and
-the mouse can still grab them. They never go to the window manager nor take the focus. This replaces the restacking added for full-screen windows.
+the mouse can still grab them. They never go to the window manager nor take the focus, and xfwm4 is told the time of the
+click on them, without which it refused to resize the window. This replaces the restacking added for full-screen windows.
 
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
@@ -39,6 +40,21 @@ the mouse can still grab them. They never go to the window manager nor take the 
      if (!is_virtual_desktop())
      {
          set_net_active_window( hwnd, previous );
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1536,6 +1536,12 @@
+     xev.xclient.data.l[3] = button; /* button */
+     xev.xclient.data.l[4] = 0; /* unused */
+ 
++    /* The window manager grabs the pointer with the time of the last event that it has seen, which the X
++     * server refuses if it is older than our automatic grab. It has not seen the click if that was on an
++     * unmanaged window, like the shadow windows of Office: appending nothing to a property tells it the time. */
++    XChangeProperty( display, win, XInternAtom( display, "__wine_x11_move_resize_time", False ), XA_CARDINAL, 32,
++                     PropModeAppend, (unsigned char *)&button, 0 );
++
+     /* need to ungrab the pointer that may have been automatically grabbed
+      * with a ButtonPress event */
+     XUngrabPointer( display, CurrentTime );
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
 @@ -469,8 +469,13 @@
