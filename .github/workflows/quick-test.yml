@@ -20,15 +20,9 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 xvfb xauth unzip xfwm4 xfconf xterm xdotool x11-utils x11-xserver-utils imagemagick dbus-x11 \
             libfreetype6 libfontconfig1 libgnutls30t64 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
             libxinerama1 libxcomposite1 libxxf86vm1 libdbus-1-3 libgl1 libegl1 libgl1-mesa-dri libvulkan1 libsecret-1-0 fonts-dejavu-core fonts-liberation mesa-vulkan-drivers >/dev/null
-      - name: published runner and new files
-        run: |
-          mkdir -p "$HOME/q/rel"; cd "$HOME/q"
-          curl -fsSL -o llvm.zip https://github.com/mstorsjo/llvm-mingw/releases/download/20250709/llvm-mingw-20250709-ucrt-x86_64.zip; unzip -q llvm.zip -d llvm; rm llvm.zip; mkdir -p dll
-          gh release download soda-office365-r3 -R "$GITHUB_REPOSITORY" -p soda-office365-arm64.zip -D rel
-          unzip -q rel/soda-office365-arm64.zip -d rel; bash rel/soda-office365-arm64/install.sh "$HOME/q/runners" | tail -2
       - name: the new release
         run: |
-          cd "$HOME/q"; mkdir -p r4; cd r4; gh release download soda-office365-r4 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
+          mkdir -p "$HOME/q/r4"; cd "$HOME/q/r4"; gh release download soda-office365-r4 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
           sha256sum -c *.sha256; unzip -q soda-office365-arm64.zip; bash soda-office365-arm64/install.sh "$HOME/q/new"
       - name: compare
         run: xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash .github/quick-test/test.sh "$HOME/q" 2>&1 | tee "$HOME/q/log.txt"
