@@ -23,8 +23,7 @@ jobs:
         run: |
           mkdir -p "$HOME/q/rel"; cd "$HOME/q"
           fetch() { n="$(gh api "repos/$1/actions/runs/$2/artifacts" --jq '.artifacts[].name' | grep "$3" | head -1)"; gh run download "$2" -R "$1" -n "$n" -D "$4"; echo "$n" > "$4/name"; }
-          fetch "$GITHUB_REPOSITORY" 51777832078 windows-ui ui
-          fetch "$GITHUB_REPOSITORY" 51778577839 windows-ui dll
+          fetch "$GITHUB_REPOSITORY" 51788399838 windows-ui dll
           fetch inaciopestana/mesa-for-android-container 51772204769 resolute mesa || echo "mesa not reachable from here"
           gh release download soda-office365-r3 -R "$GITHUB_REPOSITORY" -p soda-office365-arm64.zip -D rel
           unzip -q rel/soda-office365-arm64.zip -d rel; bash rel/soda-office365-arm64/install.sh "$HOME/q/runners" | tail -2

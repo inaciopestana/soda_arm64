@@ -46,6 +46,8 @@ static ICompositionGraphicsDevice *gdev;
 static ICompositionGraphicsDevice2 *gdev2;
 static ID3D11Device *d3d;
 static ID2D1Device *d2d;
+static ICompositionPropertySet *props;
+static HSTRING str( const WCHAR *t ) { HSTRING h; WindowsCreateString( t, wcslen( t ), &h ); return h; }
 
 static unsigned int seed = 1;
 static unsigned int rnd( unsigned int n ) { seed = seed * 1103515245 + 12345; return ((seed >> 16) & 0x7fff) % n; }
@@ -230,7 +232,7 @@ static const char *mutate(void)
     struct Vector3 v3 = {rf( -20, 400 ), rf( -20, 280 ), 0};
     struct Vector2 v2 = {rf( 30, 260 ), rf( 30, 200 )};
 
-    switch (rnd( 18 ))
+    switch (rnd( 26 ))
     {
     case 0: IVisual_put_Offset( v->v, v3 ); return "offset";
     case 1: IVisual_put_Size( v->v, v2 ); return "size";
@@ -260,6 +262,29 @@ static const char *mutate(void)
         break;
     case 16: return "nothing";
     case 17: if (nvis < MAXV) { add_visual(); return "add"; } break;
+    case 18: { IVisual2 *v2i; struct vis *o = &vis[rnd( nvis )]; BOOL off = rnd( 3 ) == 0;
+        if (FAILED(IVisual_QueryInterface( v->v, &IID_IVisual2, (void **)&v2i ))) break;
+        IVisual2_put_ParentForTransform( v2i, off || o == v ? NULL : o->v ); IVisual2_Release( v2i ); return off ? "no transform parent" : "transform parent"; }
+    case 19: { static const WCHAR *texts[] = {L"Vector3(p.X, p.X * 0.5, 0)", L"Vector3(this.CurrentValue.X, p.X, 0)", L"p.V + Vector3(5, 5, 0)"};
+        IExpressionAnimation *e; ICompositionAnimation *a; ICompositionObject *o, *po;
+        CHECK( ICompositor_CreateExpressionAnimationWithExpression( comp, str( texts[rnd( 3 )] ), &e ) );
+        CHECK( IExpressionAnimation_QueryInterface( e, &IID_ICompositionAnimation, (void **)&a ) );
+        CHECK( ICompositionPropertySet_QueryInterface( props, &IID_ICompositionObject, (void **)&po ) );
+        CHECK( ICompositionAnimation_SetReferenceParameter( a, str( L"p" ), po ) );
+        CHECK( IVisual_QueryInterface( v->v, &IID_ICompositionObject, (void **)&o ) );
+        ICompositionObject_StartAnimation( o, str( L"Offset" ), a ); return "bind offset"; }
+    case 20: case 21: CHECK( ICompositionPropertySet_InsertScalar( props, str( L"X" ), rf( 0, 300 ) ) );
+        CHECK( ICompositionPropertySet_InsertVector3( props, str( L"V" ), v3 ) ); return "property";
+    case 22: { struct Matrix4x4 m = {0}; m.M11 = m.M22 = rf( 0.7f, 1.3f ); m.M33 = m.M44 = 1; m.M41 = rf( -40, 40 ); m.M42 = rf( -40, 40 );
+        IVisual_put_TransformMatrix( v->v, m ); return "matrix"; }
+    case 23: { ICompositionObject *o; CHECK( IVisual_QueryInterface( v->v, &IID_ICompositionObject, (void **)&o ) );
+        ICompositionObject_StopAnimation( o, str( L"Offset" ) ); return "unbind"; }
+    case 24: if (v->surface) { ICompositionDrawingSurfaceInterop *interop;
+        CHECK( ICompositionDrawingSurface_QueryInterface( v->surface, &IID_ICompositionDrawingSurfaceInterop, (void **)&interop ) );
+        ICompositionDrawingSurfaceInterop_Scroll( interop, NULL, NULL, (int)rnd( 30 ) - 15, (int)rnd( 30 ) - 15 );
+        ICompositionDrawingSurfaceInterop_Release( interop ); return "scroll"; } break;
+    case 25: { IVisual2 *v2i; struct Vector2 r = {rf( 0, 0.4f ), rf( 0, 0.4f )}; CHECK( IVisual_QueryInterface( v->v, &IID_IVisual2, (void **)&v2i ) );
+        IVisual2_put_RelativeSizeAdjustment( v2i, r ); IVisual2_Release( v2i ); return "relative size"; }
     }
     return "none";
 }
@@ -386,6 +411,9 @@ int main( int argc, char **argv )
             CHECK( IVisualCollection_InsertAtTop( children, sv ) );
         }
     }
+    CHECK( ICompositor_CreatePropertySet( comp, &props ) );
+    CHECK( ICompositionPropertySet_InsertScalar( props, str( L"X" ), 50 ) );
+    { struct Vector3 v = {100, 50, 0}; CHECK( ICompositionPropertySet_InsertVector3( props, str( L"V" ), v ) ); }
     for (i = 0; i < 16; i++) add_visual();
     QueryPerformanceFrequency( &freq );
     for (step = 0; step < steps; step++)
