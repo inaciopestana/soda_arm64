@@ -1,0 +1,330 @@
+dwrite: keep the sizes of a font face, and the font faces used last.
+
+Each measurement and each bitmap of a glyph made a new FT_Size and destroyed
+it.  With hinting, as in the GDI compatible measuring modes, FreeType runs the
+font program and the control value program of the font for each new size.  This
+took 39 percent of the time of the interface thread of Word when the ribbon
+changed, 26 percent when it scrolled, and 33 percent of Excel's for the
+ribbon.  Keep the last eight sizes of a face.
+
+Applications also release their font faces after each piece of text, and with
+the last reference went the FreeType face, the metrics, the glyph bitmaps and
+the shaping data.  Keep the 64 local font faces used last in the factory.
+
+A test which measures and draws the labels of a ribbon went from 1.02 ms to
+0.045 ms for each label, with identical metrics and bitmaps.
+
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -5325,8 +5325,8 @@
+     IDWriteFontFileStream_AddRef(fontface->cmap.stream);
+     release_font_data(font_data);
+ 
+-    fontface->cached = factory_cache_fontface(fontface->factory, cached_list, &fontface->IDWriteFontFace5_iface);
+     fontface->get_font_object = dwrite_fontface_get_font_object;
++    fontface->cached = factory_cache_fontface(fontface->factory, cached_list, &fontface->IDWriteFontFace5_iface);
+ 
+     *ret = &fontface->IDWriteFontFace5_iface;
+ 
+--- a/dlls/dwrite/freetype.c
++++ b/dlls/dwrite/freetype.c
+@@ -91,39 +91,86 @@
+ 
+ #define FaceFromObject(o) ((FT_Face)(ULONG_PTR)(o))
+ 
+-static FT_Size freetype_set_face_size(FT_Face face, FT_UInt emsize)
++/* A new FT_Size has to run the font program and the control value program of a TrueType font before the first hinted
++ * glyph, which takes a hundred times as long as the glyph. Keep the sizes used last. */
++struct face_sizes
++{
++    struct
++    {
++        FT_Size size;
++        FT_F26Dot6 height;
++        BOOL pixels;
++    } entries[8];
++    unsigned int count;
++};
++
++static void face_sizes_finalizer(void *object)
++{
++    FT_Face face = object;
++
++    /* FT_Done_Face() destroys the sizes. */
++    free(face->generic.data);
++    face->generic.data = NULL;
++}
++
++static FT_Size freetype_get_face_size(FT_Face face, FT_F26Dot6 height, BOOL pixels)
+ {
++    struct face_sizes *sizes = face->generic.data;
++    unsigned int i;
++    FT_Error error;
+     FT_Size size;
+ 
+-    if (pFT_New_Size(face, &size)) return NULL;
++    if (!sizes)
++    {
++        if (!(sizes = calloc(1, sizeof(*sizes)))) return NULL;
++        face->generic.data = sizes;
++        face->generic.finalizer = face_sizes_finalizer;
++    }
+ 
+-    pFT_Activate_Size(size);
++    for (i = 0; i < sizes->count; ++i)
++    {
++        if (sizes->entries[i].height == height && sizes->entries[i].pixels == pixels) break;
++    }
+ 
+-    if (pFT_Set_Pixel_Sizes(face, emsize, emsize))
++    if (i < sizes->count)
+     {
+-        pFT_Done_Size(size);
+-        return NULL;
++        size = sizes->entries[i].size;
++        pFT_Activate_Size(size);
++    }
++    else
++    {
++        if (pFT_New_Size(face, &size)) return NULL;
++        pFT_Activate_Size(size);
++
++        if (pixels) error = pFT_Set_Pixel_Sizes(face, height, height);
++        else error = pFT_Set_Char_Size(face, height, 0, 72, 72);
++        if (error)
++        {
++            pFT_Done_Size(size);
++            return NULL;
++        }
++
++        if (i == ARRAY_SIZE(sizes->entries)) pFT_Done_Size(sizes->entries[--i].size);
++        else ++sizes->count;
+     }
+ 
++    memmove(sizes->entries + 1, sizes->entries, i * sizeof(*sizes->entries));
++    sizes->entries[0].size = size;
++    sizes->entries[0].height = height;
++    sizes->entries[0].pixels = pixels;
++
+     return size;
+ }
+ 
++static FT_Size freetype_set_face_size(FT_Face face, FT_UInt emsize)
++{
++    return freetype_get_face_size(face, emsize, TRUE);
++}
++
+ /* Fractional size, without rounding to whole pixels. */
+ static FT_Size freetype_set_face_char_size(FT_Face face, float emsize)
+ {
+-    FT_Size size;
+-
+-    if (pFT_New_Size(face, &size)) return NULL;
+-
+-    pFT_Activate_Size(size);
+-
+-    if (pFT_Set_Char_Size(face, emsize * 64.0f + 0.5f, 0, 72, 72))
+-    {
+-        pFT_Done_Size(size);
+-        return NULL;
+-    }
+-
+-    return size;
++    return freetype_get_face_size(face, emsize * 64.0f + 0.5f, FALSE);
+ }
+ 
+ static BOOL freetype_glyph_has_contours(FT_Face face)
+@@ -254,8 +301,6 @@
+         }
+     }
+ 
+-    pFT_Done_Size(size);
+-
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -508,8 +553,6 @@
+         }
+     }
+ 
+-    pFT_Done_Size(size);
+-
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -584,7 +627,6 @@
+         pFT_Glyph_Transform(glyph, &m, &delta);
+     }
+ 
+-    pFT_Done_Size(size);
+     return glyph;
+ }
+ 
+@@ -617,7 +659,6 @@
+     if (pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+     {
+         WARN("Failed to load glyph %u.\n", params->glyph);
+-        pFT_Done_Size(size);
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
+@@ -633,7 +674,6 @@
+ 
+     pFT_Glyph_Get_CBox(glyph, FT_GLYPH_BBOX_PIXELS, &bbox);
+     pFT_Done_Glyph(glyph);
+-    pFT_Done_Size(size);
+ 
+     /* flip Y axis */
+     SetRect(params->bbox, bbox.xMin, -bbox.yMax, bbox.xMax, -bbox.yMin);
+@@ -784,8 +824,6 @@
+         pFT_Done_Glyph(glyph);
+     }
+ 
+-    pFT_Done_Size(size);
+-
+     return ret;
+ }
+ 
+@@ -807,8 +845,6 @@
+         *params->has_contours = freetype_glyph_has_contours(face);
+     }
+ 
+-    pFT_Done_Size(size);
+-
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -613,6 +613,11 @@
+     IDWriteFontFileLoader *localfontfileloader;
+     struct list localfontfaces;
+ 
++    /* Applications often release a font face after each piece of text. These are kept for the next one, with all they
++     * have cached. */
++    IDWriteFontFace5 *recent_fontfaces[64];
++    unsigned int recent_fontface_count;
++
+     struct list collection_loaders;
+     struct list file_loaders;
+ 
+@@ -652,12 +657,55 @@
+     memset(&factory->system_set, 0, sizeof(factory->system_set));
+ }
+ 
++static void factory_release_recent_fontfaces(struct dwritefactory *factory)
++{
++    IDWriteFontFace5 *fontfaces[ARRAY_SIZE(factory->recent_fontfaces)];
++    unsigned int i, count;
++
++    EnterCriticalSection(&factory->cs);
++    count = factory->recent_fontface_count;
++    memcpy(fontfaces, factory->recent_fontfaces, count * sizeof(*fontfaces));
++    factory->recent_fontface_count = 0;
++    LeaveCriticalSection(&factory->cs);
++
++    for (i = 0; i < count; ++i)
++        IDWriteFontFace5_Release(fontfaces[i]);
++}
++
++/* Returns the font face which had to go, for the caller to release it without holding the lock. */
++static IDWriteFontFace5 *factory_keep_fontface(struct dwritefactory *factory, IDWriteFontFace5 *fontface)
++{
++    IDWriteFontFace5 **recent = factory->recent_fontfaces, *last = NULL;
++    unsigned int i;
++
++    for (i = 0; i < factory->recent_fontface_count; ++i)
++    {
++        if (recent[i] == fontface) break;
++    }
++
++    if (i == factory->recent_fontface_count)
++    {
++        if (i == ARRAY_SIZE(factory->recent_fontfaces))
++            last = recent[--i];
++        else
++            ++factory->recent_fontface_count;
++        IDWriteFontFace5_AddRef(fontface);
++    }
++
++    memmove(recent + 1, recent, i * sizeof(*recent));
++    recent[0] = fontface;
++
++    return last;
++}
++
+ static void release_dwritefactory(struct dwritefactory *factory)
+ {
+     struct fileloader *fileloader, *fileloader2;
+     struct collectionloader *loader, *loader2;
+     unsigned int i;
+ 
++    factory_release_recent_fontfaces(factory);
++
+     EnterCriticalSection(&factory->cs);
+     release_fontface_cache(&factory->localfontfaces);
+     LeaveCriticalSection(&factory->cs);
+@@ -792,7 +840,13 @@
+ static ULONG WINAPI dwritefactory_Release(IDWriteFactory7 *iface)
+ {
+     struct dwritefactory *factory = impl_from_IDWriteFactory7(iface);
+-    ULONG refcount = InterlockedDecrement(&factory->refcount);
++    ULONG refcount;
++
++    /* Each font face has a reference to the factory. Let them go when nothing else has one. */
++    if (factory->recent_fontface_count && factory->refcount == factory->recent_fontface_count + 1)
++        factory_release_recent_fontfaces(factory);
++
++    refcount = InterlockedDecrement(&factory->refcount);
+ 
+     TRACE("%p, refcount %lu.\n", iface, refcount);
+ 
+@@ -945,6 +999,7 @@
+         DWRITE_FONT_SIMULATIONS simulations, struct list **cached_list, REFIID riid, void **obj)
+ {
+     struct dwritefactory *factory = impl_from_IDWriteFactory7(iface);
++    IDWriteFontFace5 *released = NULL;
+     struct fontfacecached *cached;
+     IDWriteFontFileLoader *loader;
+     struct list *fontfaces;
+@@ -1006,6 +1061,8 @@
+         {
+             if (FAILED(hr = IDWriteFontFace5_QueryInterface(cached->fontface, riid, obj)))
+                 WARN("Failed to get %s from fontface, hr %#lx.\n", debugstr_guid(riid), hr);
++            else if (fontfaces == &factory->localfontfaces)
++                released = factory_keep_fontface(factory, cached->fontface);
+ 
+             TRACE("returning cached fontface %p\n", cached->fontface);
+             break;
+@@ -1014,6 +1071,9 @@
+ 
+     LeaveCriticalSection(&factory->cs);
+ 
++    if (released)
++        IDWriteFontFace5_Release(released);
++
+     return *obj ? S_OK : S_FALSE;
+ }
+ 
+@@ -1021,6 +1081,7 @@
+         IDWriteFontFace5 *fontface)
+ {
+     struct dwritefactory *factory = impl_from_IDWriteFactory7(iface);
++    IDWriteFontFace5 *released = NULL;
+     struct fontfacecached *cached;
+ 
+     /* new cache entry */
+@@ -1030,8 +1091,13 @@
+     cached->fontface = fontface;
+     EnterCriticalSection(&factory->cs);
+     list_add_tail(fontfaces, &cached->entry);
++    if (fontfaces == &factory->localfontfaces)
++        released = factory_keep_fontface(factory, fontface);
+     LeaveCriticalSection(&factory->cs);
+ 
++    if (released)
++        IDWriteFontFace5_Release(released);
++
+     return cached;
+ }
+ 
