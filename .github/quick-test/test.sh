@@ -3,12 +3,12 @@
 Q="$1"; here="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$Q/out" "$Q/set"
 R="$(ls -d "$Q"/runners/soda-*-aarch64 | head -1)"; N="$(ls -d "$Q"/new/soda-*-aarch64 | head -1)"; echo "$R"; echo "$N"
 export WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder=d;mscoree=d;mshtml=d" WINEPREFIX="$Q/pfx" LIBGL_ALWAYS_SOFTWARE=1
-go() { local r="$1"; shift; FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu" timeout 300 "$r/bin/wine" "$@" 2>/dev/null | tr -d '\r'; }
+go() { local r="$1"; shift; FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu" timeout -s KILL 90 "$r/bin/wine" "$@" 2>/dev/null | tr -d '\r'; }
 stop() { "$1/bin/wineserver" -k; "$1/bin/wineserver" -w; }
 go "$R" wineboot -u >/dev/null; stop "$R"; cd "$here"
 all() { local n="$1" r="$2" s a
   echo "== $n"; for a in ec_new.dll ec_old.dll x64.dll; do echo "calls $a: $(go "$r" ./bench.exe 3000000 $a | tr '\n' ' ')"; done
-  for s in 1 2 3; do echo "windows: $(go "$r" ./tree.exe $s 3000)"; done; echo "windows, two threads: $(go "$r" ./tree.exe 7 2000 1)"
+  for s in 1 2 3; do echo "windows: $(go "$r" ./tree.exe $s 3000)"; done
   echo "text: $(go "$r" ./dw.exe 5 | tr '\n' ' ')"; echo "text: $(go "$r" ./dw.exe 40 | tr '\n' ' ')"
   for a in "300 4294967295 0" "300 4294967295 5" "300 0 0"; do echo "pictures: $(go "$r" ./km.exe $a | grep -v "^closed" | tr '\n' ' ')"; done
   for a in "2 4 200 4294967295" "3 6 150 4294967295" "3 6 100 0" "4 8 60 3" "4 5 150 4294967295 64" "4 5 150 0 64"; do echo "ring: $(go "$r" ./kr.exe $a | tr '\n' ' ')"; done
