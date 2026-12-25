@@ -7,6 +7,7 @@ x86_64-w64-mingw32-gcc "$here/webservices-smoke.c" -O2 -w -o "$w/ws.exe" "$w/lib
 x86_64-w64-mingw32-gcc "$here/dialog-smoke.c" -O2 -w -o "$w/dialog.exe" -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lcomdlg32 -lgdi32
 x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.exe" -lole32 -lruntimeobject
 x86_64-w64-mingw32-gcc "$here/animation-smoke.c" -O2 -w -o "$w/animation.exe"
+x86_64-w64-mingw32-g++ "$here/color-font-smoke.cpp" -municode -static -O2 -w -o "$w/colorfont.exe" -ldwrite
 unzip -q "$out/soda-office365-arm64.zip" -d "$w/unzipped"
 bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners"
 bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners" | grep 'already installed'
@@ -23,6 +24,8 @@ check "file dialog in local and cloud folders" 'END failures=0' "$w/dialog.log"
 echo "== window animation setting"
 for v in "" 0 "" 1 ""; do timeout 60 "$r/bin/wine" "$w/animation.exe" $v || true; done | tr -d '\r' | tee "$w/animation.log"
 if [ "$(tr '\n' ' ' < "$w/animation.log")" = "animation=1 animation=0 animation=0 animation=1 animation=1 " ]; then echo "OK   on by default, kept when changed"; else echo "FAIL window animation setting"; bad=$((bad+1)); fi
+echo "== color icons"; cp "$here/colors-out-of-order.ttf" "$w/"; { (cd "$w" && timeout 60 "$r/bin/wine" colorfont.exe colors-out-of-order.ttf) || true; } | tr -d '\r' | tee "$w/colorfont.log"
+check "colors listed out of order" 'colored=40 layers=80' "$w/colorfont.log"
 echo "== windows.ui used with Office 2108"
 cp "$r/share/office365/windows.ui.2108.dll" "$WINEPREFIX/drive_c/windows/system32/"
 "$r/bin/wine" reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.Composition.CompositionEffectSourceParameter' /v DllPath /d 'C:\windows\system32\windows.ui.2108.dll' /f

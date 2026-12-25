@@ -6,6 +6,10 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## The icons have their colors
+
+New since `soda-office365-r5`: about half of the colored icons of the ribbon and the menus were drawn in a single color, and the dotted lines of the border icons were only some loose dots. Office keeps these icons in color fonts that list them out of order, and Wine did not find 2,745 of the 5,520 in the main one. Now it finds all of them.
+
 ## Excel moves like Word and PowerPoint
 
 New since `soda-office365-r4`: the ribbon and the File page of Excel now move like those of the other two. Wine always answered "off" when a program asked whether windows are animated (`SPI_GETANIMATION`), and Excel then turned all its own animations off. A change of tab in Excel now draws 39 frames instead of 4 or 5, the same as Word.
@@ -35,7 +39,7 @@ To go back, use the release [`soda-office365-r3`](https://github.com/inaciopesta
 
 ## Fixes
 
-On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22`, plus the earlier ones in the same folder):
+On top of Soda 39 for Office (patches `*-office-01` to `*-office-14`, `*-office-22` and `*-office-23`, plus the earlier ones in the same folder):
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|
@@ -50,6 +54,7 @@ On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-offi
 | `winex11` | the shadow windows of Office stayed above every other window, black without a compositor | a black frame around Office and over the other programs and the slide show |
 | `dwrite` | letters fitted to the pixel grid, at a rounded size and position | visible steps in the curves of the letters, uneven spacing |
 | `d2d1` | no antialiasing of shapes and large text, strokes did not follow curves, arcs were lines | jagged shapes and slide titles, curves drawn as straight lines |
+| `dwrite` | the colors of a glyph were not found in fonts that list them out of order | half of the icons without color, border icons without their dotted lines |
 | `win32u` | the animation of windows was always reported as off | no animations in Excel |
 | `win32u` | menus with old ClearType text (option `SmoothText`, set by the installer) | color fringes in the letters of menus and boxes |
 
