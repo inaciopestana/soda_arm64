@@ -22,9 +22,7 @@ jobs:
       - name: published runner and new files
         run: |
           mkdir -p "$HOME/q/rel"; cd "$HOME/q"
-          fetch() { n="$(gh api "repos/$1/actions/runs/$2/artifacts" --jq '.artifacts[].name' | grep "$3" | head -1)"; gh run download "$2" -R "$1" -n "$n" -D "$4"; echo "$n" > "$4/name"; }
-          fetch "$GITHUB_REPOSITORY" 51788399838 windows-ui dll
-          fetch inaciopestana/mesa-for-android-container 51772204769 resolute mesa || echo "mesa not reachable from here"
+          curl -fsSL -o llvm.zip https://github.com/mstorsjo/llvm-mingw/releases/download/20250709/llvm-mingw-20250709-ucrt-x86_64.zip; unzip -q llvm.zip -d llvm; rm llvm.zip; mkdir -p dll
           gh release download soda-office365-r3 -R "$GITHUB_REPOSITORY" -p soda-office365-arm64.zip -D rel
           unzip -q rel/soda-office365-arm64.zip -d rel; bash rel/soda-office365-arm64/install.sh "$HOME/q/runners" | tail -2
       - name: compare
@@ -32,6 +30,6 @@ jobs:
       - name: publish on a branch
         if: always()
         run: |
-          cd "$HOME/q"; mkdir pub; cp log.txt pub/ || true; cp -r out pub/ || true; for d in ui dll mesa; do cp -r $d pub/ || true; done
+          cd "$HOME/q"; mkdir pub; cp log.txt pub/ || true; cp -r out pub/ || true; for d in ui; do cp -r $d pub/ || true; done
           cd pub; git init -q -b quick-dlls; git add -A; git -c user.name=quick-test -c user.email=noreply@github.com commit -qm "quick DLLs and test of $GITHUB_SHA"
           git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" quick-dlls
