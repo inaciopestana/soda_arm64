@@ -26,10 +26,10 @@ jobs:
           curl -fsSL -o llvm.zip https://github.com/mstorsjo/llvm-mingw/releases/download/20250709/llvm-mingw-20250709-ucrt-x86_64.zip; unzip -q llvm.zip -d llvm; rm llvm.zip; mkdir -p dll
           gh release download soda-office365-r3 -R "$GITHUB_REPOSITORY" -p soda-office365-arm64.zip -D rel
           unzip -q rel/soda-office365-arm64.zip -d rel; bash rel/soda-office365-arm64/install.sh "$HOME/q/runners" | tail -2
-      - name: files of the performance build
-        env: {RUN_ID: '51813243790'}
+      - name: the new release
         run: |
-          cd "$HOME/q"; mkdir -p new; gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -p '*-windows-ui' -D new; find new -name wineserver
+          cd "$HOME/q"; mkdir -p r4; cd r4; gh release download soda-office365-r4 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
+          sha256sum -c *.sha256; unzip -q soda-office365-arm64.zip; bash soda-office365-arm64/install.sh "$HOME/q/new"
       - name: compare
         run: xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash .github/quick-test/test.sh "$HOME/q" 2>&1 | tee "$HOME/q/log.txt"
       - name: publish on a branch
