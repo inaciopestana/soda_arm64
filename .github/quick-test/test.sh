@@ -19,8 +19,7 @@ for r in "$R" "$N"; do
   echo "== $(basename "$r")"; WINEDEBUG=+loaddll go "$r" 2 1 2>&1 | grep -a -i "windows.ui\|no dll" | head -4
 done
 sha256sum "$Q/ui/lib/wine/aarch64-windows/windows.ui.dll" "$R/share/office365/windows.ui.2108.dll" "$N/share/office365/windows.ui.2108.dll" "$Q"/pfx-*/drive_c/windows/system32/windows.ui.2108.dll
-echo "old: $(go "$R" 100 7 1 2>/dev/null)"
-echo "new: $(WINE_UI_PERF='C:\perf.txt' go "$N" 100 7 1 2>/dev/null)"
-ls -la "$Q/pfx-trial/drive_c"; tail -5 "$Q/pfx-trial/drive_c/perf.txt"
-WINEDEBUG=+file,+environ WINE_UI_PERF='C:\perf.txt' go "$N" 6 7 1 2>&1 | grep -a -i "perf" | head
-cp -a "$Q/pfx-trial/drive_c/windows/system32/windows.ui.2108.dll" "$Q/out/"
+echo "environment:"; WINE_UI_PERF='C:\perf.txt' UIPERF=1 WINEPREFIX="$Q/pfx-trial" "$N/bin/wine" cmd /c set 2>/dev/null | grep -a -i "perf\|^wine" | head
+for r in "$R" "$N"; do WINEDEBUG=+win go "$r" 40 7 1 > "$Q/out/t-$(basename "$r").log" 2>&1; echo "$(basename "$r"): $(tail -1 "$Q/out/t-$(basename "$r").log") UpdateLayered $(grep -a -c 'NtUserUpdateLayeredWindow window' "$Q/out/t-$(basename "$r").log") SetWindowPos $(grep -a -c 'NtUserSetWindowPos hwnd' "$Q/out/t-$(basename "$r").log")"; gzip "$Q/out/t-$(basename "$r").log"; done
+sudo apt-get install -y -qq linux-tools-common >/dev/null 2>&1
+nproc; LIBGL_DEBUG=verbose go "$N" 4 7 1 2>&1 | grep -i -a "libgl\|llvm" | head -5
