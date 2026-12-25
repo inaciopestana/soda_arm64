@@ -1,0 +1,1574 @@
+windows.ui: draw and show only the composition layers that changed.
+
+Every Commit() drew all the layers of all the windows again, read each one back
+from the GPU and gave the whole image to UpdateLayeredWindow(), also when nothing
+in it had changed.  Office has about eight layers per window.
+
+- A layer gets a signature of everything that it is drawn from: properties and
+  evaluated expressions of the visuals, brushes, content of the surfaces, shapes.
+  With the same signature the layer is neither drawn nor read nor shown.
+- The last image is kept.  The new one is compared with it while it is copied,
+  and only the changed rectangle is given to the window.
+- The work of all the layers is queued before the first one is read, so there is
+  one wait for the GPU and not one for each layer.  This replaces the threads,
+  which drew several layers at once and could stop the program; WINE_UI_SERIAL
+  has no effect any more.
+- Layers already in their place are not moved again, and their order is never
+  wrong for a moment.
+- WINE_UI_PERF=<file> writes where the time goes, once a second.
+
+The pixels are the same: checked with random changes to visuals, animations,
+brushes, surfaces, clips and windows, comparing the screen after each one.
+
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -21,6 +21,7 @@
+ #include <limits.h>
+ #include <math.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include "private.h"
+ #include "initguid.h"
+ #include "corerror.h"
+@@ -30,6 +31,9 @@
+ #include "dxgi.h"
+ #include "dxgi1_2.h"
+ #include "effect_graph.h"
++#if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__)
++#include <emmintrin.h>
++#endif
+ 
+ #include "wine/debug.h"
+ #include "wine/list.h"
+@@ -243,8 +247,19 @@
+     ID2D1Device *render_device;
+     ID2D1DeviceContext *render_context;
+     ID2D1Bitmap1 *render_bitmap;
+-    ID2D1Bitmap1 *render_snapshot;
+     ID2D1Bitmap1 *readback_bitmap;
++    HDC present_dc;         /* last frame shown, kept to compare with the next one */
++    HBITMAP present_dib;
++    HGDIOBJ present_old;
++    BYTE *present_pixels;
++    BYTE *row;
++    BOOL present_valid;     /* present_pixels holds the last frame drawn */
++    BOOL frame_valid;       /* render_bitmap holds the last frame drawn */
++    BOOL signature_valid;
++    ULONG64 signature;      /* everything that the last frame was drawn from */
++    DWORD present_full;     /* time of the last present of the whole layer */
++    DWORD present_time;
++    DWORD checked;          /* time of the last check of the window order */
+     struct list entry;
+     struct list layer_entry;
+     CRITICAL_SECTION render_cs;
+@@ -256,14 +271,7 @@
+     BOOL linked;
+     BOOL layer_linked;
+     BOOL rendering;
+-    BOOL present_pending;
+-    BOOL defer_window_calls;
+-    BOOL position_pending;
+-    BOOL apply_pending;
+-    HDC ulw_dc;
+-    HBITMAP ulw_bitmap;
+-    HGDIOBJ ulw_previous;
+-    LONGLONG perf_start;
++    BOOL repaint_pending;
+     LONG ref;
+ };
+ 
+@@ -280,6 +288,7 @@
+ static HINSTANCE layer_instance;
+ static const WCHAR layer_class_name[] = L"Wine.UI.Composition.Layer";
+ 
++static void desktop_window_target_free_present( struct desktop_window_target *target );
+ static void desktop_window_target_repaint( struct desktop_window_target *target );
+ 
+ static inline struct desktop_window_target *impl_from_IDesktopWindowTarget( IDesktopWindowTarget *iface )
+@@ -327,13 +336,14 @@
+ 
+ static void desktop_window_target_reset_renderer( struct desktop_window_target *impl )
+ {
+-    if (impl->render_snapshot) ID2D1Bitmap1_Release( impl->render_snapshot );
+     if (impl->render_bitmap) ID2D1Bitmap1_Release( impl->render_bitmap );
+     if (impl->render_context) ID2D1DeviceContext_Release( impl->render_context );
+     if (impl->render_device) ID2D1Device_Release( impl->render_device );
+     if (impl->readback_bitmap) ID2D1Bitmap1_Release( impl->readback_bitmap );
++    desktop_window_target_free_present( impl );
++    impl->signature_valid = FALSE;
++    impl->frame_valid = FALSE;
+     impl->render_bitmap = NULL;
+-    impl->render_snapshot = NULL;
+     impl->render_context = NULL;
+     impl->render_device = NULL;
+     impl->readback_bitmap = NULL;
+@@ -737,9 +747,21 @@
+     BOOL virtual;
+     POINT bitmap_offset;
+     struct list tiles;
++    LONG64 generation;      /* changes whenever the content may have changed, never repeats */
+     LONG ref;
+ };
+ 
++static LONG64 content_generation;
++
++static void drawing_surface_changed( struct composition_drawing_surface *surface )
++{
++    LONG64 value = InterlockedIncrement64( &content_generation ), previous = 0, found;
++
++    /* not InterlockedExchange64(), which 32-bit compilers do not always have */
++    while ((found = InterlockedCompareExchange64( &surface->generation, value, previous )) != previous)
++        previous = found;
++}
++
+ static const GUID redirect_visual_iid =
+     {0x8cc6e340,0x8b75,0x5422,{0xb0,0x6f,0x09,0xff,0xe9,0xf8,0x61,0x7e}};
+ struct redirect_visual_iface;
+@@ -7752,6 +7774,7 @@
+     ICompositionObject ICompositionObject_iface;
+     IClosable IClosable_iface;
+     struct composition_effect_graph *graph;
++    LONG64 serial;
+     ICompositor *compositor;
+     ICompositionPropertySet *properties;
+     struct effect_source_binding *bindings;
+@@ -8162,6 +8185,7 @@
+     ICompositor_AddRef( compositor );
+     InitializeCriticalSection( &impl->lock );
+     impl->graph = graph;
++    impl->serial = InterlockedIncrement64( &content_generation );
+     composition_effect_graph_add_ref( graph );
+     hr = composition_property_set_create( compositor, &impl->properties );
+     if (SUCCEEDED(hr) && !factory) hr = composition_effect_graph_init_properties( graph, impl->properties );
+@@ -12572,6 +12596,7 @@
+         if (type == NULLREGION) drawing_surface_free_tile( tile );
+     }
+     DeleteObject( keep );
++    drawing_surface_changed( surface );
+     if (!count && surface->bitmap)
+     {
+         ID2D1DeviceContext_SetTarget( surface->context, NULL );
+@@ -12627,6 +12652,7 @@
+         ID2D1Device_Release( device );
+         return S_OK;
+     }
++    drawing_surface_changed( surface );
+     drawing_surface_clear_tiles( surface );
+     if (surface->context) ID2D1DeviceContext_SetTarget( surface->context, NULL );
+     if (surface->bitmap) ID2D1Bitmap1_Release( surface->bitmap );
+@@ -12636,6 +12662,7 @@
+     surface->context = NULL;
+     ID2D1Device_Release( surface->device );
+     surface->device = device;
++    drawing_surface_changed( surface );
+     return S_OK;
+ }
+ 
+@@ -12711,6 +12738,7 @@
+         if (FAILED(hr = ID2D1Bitmap1_GetSurface( impl->bitmap, &surface ))) return hr;
+         *update_object = surface;
+     }
++    drawing_surface_changed( impl );
+     impl->drawing = TRUE;
+     impl->d2d_update = IsEqualGUID( iid, &IID_ID2D1DeviceContext );
+     impl->suspended = FALSE;
+@@ -13655,109 +13683,497 @@
+     return NULL;
+ }
+ 
+-/* Optional timing of the composition layer pipeline, enabled with WINE_UI_PERF=1. It prints the
+- * average time of each stage every two seconds. */
+-enum ui_perf_stage
++/* Frame signature: a hash of everything that draw_composition_visual() reads.  A layer whose
++ * signature did not change would be drawn with exactly the same pixels, so it is left alone.
++ * Whatever cannot be described here makes the signature invalid, and the layer is drawn. */
++struct frame_signature
+ {
+-    UI_PERF_POSITION, UI_PERF_DRAW, UI_PERF_SNAPSHOT, UI_PERF_READBACK, UI_PERF_DIB,
+-    UI_PERF_MAP_COPY, UI_PERF_ULW, UI_PERF_TOTAL, UI_PERF_COUNT
++    ULONG64 hash;
++    BOOL valid;
+ };
+ 
+-static struct
++static LONG64 object_generation; /* shapes and geometries: see composition_object_changed() */
++
++static void signature_add( struct frame_signature *sig, const void *data, SIZE_T size )
+ {
+-    LONGLONG acc[UI_PERF_COUNT];
+-    LONG frames, enabled;
+-    LONGLONG last;
+-    LONGLONG max_total, big_total, small_total;
+-    LONG max_width, max_height, big_count, small_count;
+-} ui_perf;
++    const BYTE *bytes = data;
++    DWORD word;
++
++    while (size)
++    {
++        SIZE_T part = min( size, sizeof(word) );
++
++        word = 0;
++        memcpy( &word, bytes, part );
++        sig->hash = (sig->hash ^ word) * 0x100000001b3ull;
++        sig->hash ^= sig->hash >> 32;
++        bytes += part;
++        size -= part;
++    }
++}
+ 
+-static LONGLONG ui_perf_now( void )
++static void signature_add_uint( struct frame_signature *sig, UINT value )
+ {
+-    LARGE_INTEGER t;
+-    QueryPerformanceCounter( &t );
+-    return t.QuadPart;
++    signature_add( sig, &value, sizeof(value) );
+ }
+ 
+-static BOOL ui_perf_enabled( void )
++static void signature_add_generation( struct frame_signature *sig, LONG64 *counter )
+ {
+-    if (!ui_perf.enabled)
+-        InterlockedCompareExchange( &ui_perf.enabled, GetEnvironmentVariableA( "WINE_UI_PERF", NULL, 0 ) ? 1 : 2, 0 );
+-    return ui_perf.enabled == 1;
++    LONG64 value = InterlockedCompareExchange64( counter, 0, 0 );
++    signature_add( sig, &value, sizeof(value) );
+ }
+ 
+-static void ui_perf_add( enum ui_perf_stage stage, LONGLONG start )
++static void signature_add_gradient( struct frame_signature *sig, struct gradient_object *impl )
+ {
+-    InterlockedExchangeAdd64( &ui_perf.acc[stage], ui_perf_now() - start );
++    struct gradient_iface *view = NULL;
++    struct Color color;
++    FLOAT position;
++    HRESULT hr;
++    UINT32 i;
++
++    EnterCriticalSection( &impl->lock );
++    if (impl->closed) hr = RO_E_CLOSED;
++    else
++    {
++        signature_add( sig, &impl->start, sizeof(impl->start) );
++        signature_add( sig, &impl->end, sizeof(impl->end) );
++        signature_add( sig, &impl->anchor, sizeof(impl->anchor) );
++        signature_add( sig, &impl->center, sizeof(impl->center) );
++        signature_add( sig, &impl->scale, sizeof(impl->scale) );
++        signature_add( sig, &impl->translation, sizeof(impl->translation) );
++        signature_add( sig, &impl->transform, sizeof(impl->transform) );
++        signature_add( sig, &impl->rotation, sizeof(impl->rotation) );
++        signature_add_uint( sig, impl->mapping_mode );
++        signature_add_uint( sig, impl->extend );
++        signature_add_uint( sig, impl->interpolation );
++        hr = gradient_vector_GetView( &impl->stops->primary, &view );
++    }
++    LeaveCriticalSection( &impl->lock );
++    if (SUCCEEDED(hr))
++    {
++        signature_add_uint( sig, view->owner->count );
++        for (i = 0; SUCCEEDED(hr) && i < view->owner->count; ++i)
++        {
++            struct gradient_iface *stop = view->owner->items[i];
++            const struct gradient_stop_vtbl *vtbl = stop->lpVtbl;
++
++            if (FAILED(hr = vtbl->get_Color( stop, &color ))) break;
++            if (FAILED(hr = vtbl->get_Offset( stop, &position ))) break;
++            signature_add( sig, &color, sizeof(color) );
++            signature_add( sig, &position, sizeof(position) );
++        }
++        gradient_release( view );
++    }
++    if (FAILED(hr)) sig->valid = FALSE;
+ }
+ 
+-/* Layers differ a lot in size: remember the slowest one and the average of the large ones. */
+-static void ui_perf_layer( UINT width, UINT height, LONGLONG start )
++static void signature_add_brush( struct frame_signature *sig, ICompositionBrush *brush, UINT depth )
+ {
+-    LONGLONG dt = ui_perf_now() - start, old;
++    if (!sig->valid) return;
++    if (depth > 64)
++    {
++        sig->valid = FALSE;
++        return;
++    }
++    if (!brush) signature_add_uint( sig, 0 );
++    else if (brush->lpVtbl == &composition_brush_vtbl)
++    {
++        struct color_brush *impl = color_brush_from_ICompositionBrush( brush );
++        struct Color value;
+ 
+-    if (width * height >= 500000)
++        signature_add_uint( sig, 1 );
++        if (FAILED(color_brush_get_Color( &impl->ICompositionColorBrush_iface, &value ))) sig->valid = FALSE;
++        else signature_add( sig, &value, sizeof(value) );
++    }
++    else if (composition_brush_is_gradient( brush ))
+     {
+-        InterlockedExchangeAdd64( &ui_perf.big_total, dt );
+-        InterlockedIncrement( &ui_perf.big_count );
++        signature_add_uint( sig, 2 );
++        signature_add_gradient( sig, ((struct gradient_iface *)brush)->owner );
+     }
+-    else
++    else if (brush->lpVtbl == &surface_composition_brush_vtbl)
+     {
+-        InterlockedExchangeAdd64( &ui_perf.small_total, dt );
+-        InterlockedIncrement( &ui_perf.small_count );
++        struct surface_brush snapshot = {0};
++        struct composition_drawing_surface *surface;
++
++        signature_add_uint( sig, 3 );
++        if (!surface_brush_snapshot( surface_brush_from_ICompositionBrush( brush ), &snapshot )) return;
++        signature_add_uint( sig, snapshot.stretch );
++        signature_add_uint( sig, snapshot.interpolation_mode );
++        signature_add( sig, &snapshot.horizontal_alignment_ratio, sizeof(FLOAT) );
++        signature_add( sig, &snapshot.vertical_alignment_ratio, sizeof(FLOAT) );
++        if ((surface = drawing_surface_from_surface_brush( &snapshot )))
++            signature_add_generation( sig, &surface->generation );
++        ICompositionSurface_Release( snapshot.surface );
+     }
+-    while ((old = ui_perf.max_total) < dt)
++    else if (brush->lpVtbl == &nine_grid_composition_brush_vtbl)
+     {
+-        if (InterlockedCompareExchange64( &ui_perf.max_total, dt, old ) != old) continue;
+-        ui_perf.max_width = width;
+-        ui_perf.max_height = height;
+-        break;
++        struct nine_grid_brush *impl = nine_grid_brush_from_ICompositionBrush( brush );
++        ICompositionBrush *source = NULL;
++
++        signature_add_uint( sig, 4 );
++        EnterCriticalSection( &impl->lock );
++        if (!impl->closed && impl->source)
++        {
++            source = impl->source;
++            ICompositionBrush_AddRef( source );
++            signature_add( sig, &impl->bottom_inset, sizeof(FLOAT) );
++            signature_add( sig, &impl->bottom_inset_scale, sizeof(FLOAT) );
++            signature_add( sig, &impl->left_inset, sizeof(FLOAT) );
++            signature_add( sig, &impl->left_inset_scale, sizeof(FLOAT) );
++            signature_add( sig, &impl->right_inset, sizeof(FLOAT) );
++            signature_add( sig, &impl->right_inset_scale, sizeof(FLOAT) );
++            signature_add( sig, &impl->top_inset, sizeof(FLOAT) );
++            signature_add( sig, &impl->top_inset_scale, sizeof(FLOAT) );
++            signature_add_uint( sig, !!impl->center_hollow );
++        }
++        LeaveCriticalSection( &impl->lock );
++        signature_add_brush( sig, source, depth + 1 );
++        if (source) ICompositionBrush_Release( source );
+     }
++    else if (brush->lpVtbl == &effect_composition_brush_vtbl)
++    {
++        struct composition_effect *impl = effect_from_ICompositionBrush( brush );
++        struct composition_property_set *properties;
++        struct effect_source_binding *binding;
++        ICompositionBrush *source;
++        UINT i;
++
++        signature_add_uint( sig, 5 );
++        if (InterlockedCompareExchange( &impl->closed, 0, 0 ))
++        {
++            sig->valid = FALSE;
++            return;
++        }
++        signature_add( sig, &impl->serial, sizeof(impl->serial) );
++        if (impl->properties)
++        {
++            properties = impl_from_ICompositionPropertySet( impl->properties );
++            signature_add_uint( sig, properties->count );
++            for (i = 0; i < properties->count; ++i)
++            {
++                if (properties->values[i].binding)
++                    composition_property_set_update( properties, &properties->values[i] );
++                signature_add_uint( sig, properties->values[i].type );
++                signature_add( sig, &properties->values[i].value, sizeof(properties->values[i].value) );
++            }
++        }
++        for (i = 0, binding = impl->bindings; binding; binding = binding->next, ++i)
++        {
++            source = composition_effect_get_binding( impl, i );
++            signature_add_brush( sig, source, depth + 1 );
++            if (source) ICompositionBrush_Release( source );
++        }
++    }
++    else sig->valid = FALSE;
+ }
+ 
+-static void ui_perf_report( void )
++static void signature_add_shapes( struct frame_signature *sig, IVector_CompositionShape *shapes )
+ {
+-    LONGLONG now = GetTickCount64(), old = ui_perf.last, value;
+-    LARGE_INTEGER freq;
+-    LONG frames;
+-    unsigned int i;
+-    double ms[UI_PERF_COUNT];
++    ICompositionSpriteShape *sprite;
++    ICompositionShape *shape;
++    ICompositionBrush *brush;
++    UINT32 count, i;
++
++    /* The brushes are the only part of a shape that can change without a notification. */
++    signature_add_generation( sig, &object_generation );
++    if (FAILED(IVector_CompositionShape_get_Size( shapes, &count )))
++    {
++        sig->valid = FALSE;
++        return;
++    }
++    signature_add_uint( sig, count );
++    for (i = 0; sig->valid && i < count; ++i)
++    {
++        if (FAILED(IVector_CompositionShape_GetAt( shapes, i, &shape )))
++        {
++            sig->valid = FALSE;
++            return;
++        }
++        signature_add( sig, &shape, sizeof(shape) );
++        if (FAILED(ICompositionShape_QueryInterface( shape, &IID_ICompositionSpriteShape, (void **)&sprite )))
++            sig->valid = FALSE;
++        else
++        {
++            brush = NULL;
++            if (FAILED(ICompositionSpriteShape_get_FillBrush( sprite, &brush ))) sig->valid = FALSE;
++            signature_add_brush( sig, brush, 0 );
++            if (brush) ICompositionBrush_Release( brush );
++            brush = NULL;
++            if (FAILED(ICompositionSpriteShape_get_StrokeBrush( sprite, &brush ))) sig->valid = FALSE;
++            signature_add_brush( sig, brush, 0 );
++            if (brush) ICompositionBrush_Release( brush );
++            ICompositionSpriteShape_Release( sprite );
++        }
++        ICompositionShape_Release( shape );
++    }
++}
++
++static void signature_add_visual( struct frame_signature *sig, const struct visual_draw_root *root,
++        IVisual *visual, UINT depth )
++{
++    struct visual_collection *children;
++    struct sprite_visual *impl;
++    IInsetClip *clip;
++    IVisual *source;
++    UINT i;
++
++    if (!sig->valid) return;
++    if (!visual)
++    {
++        signature_add_uint( sig, 0 );
++        return;
++    }
++    if (depth > 64)
++    {
++        sig->valid = FALSE;
++        return;
++    }
++    impl = sprite_visual_from_IVisual( visual );
++    signature_add_uint( sig, impl->visible ? 1 : 2 );
++    if (!impl->visible) return;
++    visual_update_animations( impl );
++    signature_add( sig, &impl->anchor_point, sizeof(impl->anchor_point) );
++    signature_add( sig, &impl->relative_size_adjustment, sizeof(impl->relative_size_adjustment) );
++    signature_add( sig, &impl->center_point, sizeof(impl->center_point) );
++    signature_add( sig, &impl->offset, sizeof(impl->offset) );
++    signature_add( sig, &impl->relative_offset_adjustment, sizeof(impl->relative_offset_adjustment) );
++    signature_add( sig, &impl->scale, sizeof(impl->scale) );
++    signature_add( sig, &impl->size, sizeof(impl->size) );
++    signature_add( sig, &impl->transform_matrix, sizeof(impl->transform_matrix) );
++    signature_add( sig, &impl->opacity, sizeof(impl->opacity) );
++    if (impl->parent_for_transform)
++    {
++        /* That visual can be a hidden one, which is not looked at otherwise. */
++        D2D1_MATRIX_3X2_F world;
++        FLOAT width, height;
++
++        if (visual_get_world_transform( root, sprite_visual_from_IVisual( impl->parent_for_transform ), 0,
++                &width, &height, &world ))
++        {
++            signature_add_uint( sig, 6 );
++            signature_add( sig, &world, sizeof(world) );
++        }
++        else signature_add_uint( sig, 7 );
++    }
++
++    if (impl->clip && SUCCEEDED(ICompositionClip_QueryInterface( impl->clip, &IID_IInsetClip, (void **)&clip )))
++    {
++        struct inset_clip *inset = impl_from_IInsetClip( clip );
+ 
+-    if (old && now - old < 2000) return;
+-    if (InterlockedCompareExchange64( &ui_perf.last, now, old ) != old || !old) return;
+-    QueryPerformanceFrequency( &freq );
+-    frames = InterlockedExchange( &ui_perf.frames, 0 );
+-    for (i = 0; i < UI_PERF_COUNT; ++i)
+-    {
+-        value = InterlockedExchangeAdd64( &ui_perf.acc[i], 0 );
+-        InterlockedExchangeAdd64( &ui_perf.acc[i], -value );
+-        ms[i] = value * 1000.0 / freq.QuadPart;
+-    }
+-    if (!frames) return;
+-    {
+-        LONGLONG max_total = ui_perf.max_total, big_total = ui_perf.big_total, small_total = ui_perf.small_total;
+-        LONG big_count = ui_perf.big_count, small_count = ui_perf.small_count;
+-
+-        InterlockedExchangeAdd64( &ui_perf.max_total, -max_total );
+-        InterlockedExchangeAdd64( &ui_perf.big_total, -big_total );
+-        InterlockedExchangeAdd64( &ui_perf.small_total, -small_total );
+-        InterlockedExchangeAdd( &ui_perf.big_count, -big_count );
+-        InterlockedExchangeAdd( &ui_perf.small_count, -small_count );
+-        wine_dbg_printf( "ui-layers: slowest %ldx%ld %.1f ms | large layers (>=500k px): %ld avg %.1f ms | small layers: %ld avg %.1f ms\n",
+-                ui_perf.max_width, ui_perf.max_height, max_total * 1000.0 / freq.QuadPart,
+-                big_count, big_count ? big_total * 1000.0 / freq.QuadPart / big_count : 0.0,
+-                small_count, small_count ? small_total * 1000.0 / freq.QuadPart / small_count : 0.0 );
+-    }
+-    wine_dbg_printf( "ui-perf: %ld renders in 2 s | ms per render: position %.1f draw %.1f snapshot %.1f readback %.1f dib %.1f map+copy %.1f ulw %.1f total %.1f\n",
+-            frames, ms[0] / frames, ms[1] / frames, ms[2] / frames, ms[3] / frames, ms[4] / frames,
+-            ms[5] / frames, ms[6] / frames, ms[7] / frames );
++        inset_clip_update( inset );
++        signature_add_uint( sig, 3 );
++        signature_add( sig, &inset->left, sizeof(FLOAT) );
++        signature_add( sig, &inset->top, sizeof(FLOAT) );
++        signature_add( sig, &inset->right, sizeof(FLOAT) );
++        signature_add( sig, &inset->bottom, sizeof(FLOAT) );
++        IInsetClip_Release( clip );
++    }
++    if (impl->is_redirect)
++    {
++        source = visual_get_source( impl );
++        signature_add_uint( sig, 4 );
++        signature_add_visual( sig, root, source, depth + 1 );
++        if (source) IVisual_Release( source );
++    }
++    signature_add_brush( sig, impl->brush, 0 );
++    if (impl->shapes)
++    {
++        signature_add_uint( sig, 5 );
++        signature_add_shapes( sig, impl->shapes );
++    }
++    children = impl_from_IVisualCollection( impl->children );
++    signature_add_uint( sig, children->count );
++    for (i = 0; sig->valid && i < children->count; ++i)
++        signature_add_visual( sig, root, children->items[i], depth + 1 );
+ }
+ 
+-/* Queue the copy of the committed frame to the CPU readable bitmap. It does not wait for the GPU. */
+-static HRESULT desktop_window_target_present_start( struct desktop_window_target *target )
++static struct frame_signature frame_signature_create( const struct visual_draw_root *root )
++{
++    struct frame_signature sig = {0xcbf29ce484222325ull, TRUE};
++
++    signature_add( &sig, &root->width, sizeof(root->width) );
++    signature_add( &sig, &root->height, sizeof(root->height) );
++    signature_add_visual( &sig, root, root->visual, 0 );
++    return sig;
++}
++
++/* WINE_UI_PERF=<file> writes one line for each second with activity: where the time goes. */
++static struct
++{
++    CRITICAL_SECTION cs;
++    HANDLE file;
++    LONGLONG frequency, start, total, longest, draw, wait, show;
++    UINT commits, drawn, kept, unknown, shown, partial, equal;
++    double changed;
++} perf;
++static INIT_ONCE perf_once = INIT_ONCE_STATIC_INIT;
++static BOOL perf_enabled;
++
++static BOOL CALLBACK perf_init( INIT_ONCE *once, void *param, void **context )
++{
++    WCHAR path[MAX_PATH];
++    LARGE_INTEGER value;
++    DWORD len = GetEnvironmentVariableW( L"WINE_UI_PERF", path, ARRAY_SIZE(path) );
++
++    if (!len || len >= ARRAY_SIZE(path)) return TRUE;
++    perf.file = CreateFileW( path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL );
++    if (perf.file == INVALID_HANDLE_VALUE) return TRUE;
++    InitializeCriticalSection( &perf.cs );
++    QueryPerformanceFrequency( &value );
++    perf.frequency = value.QuadPart;
++    perf_enabled = TRUE;
++    return TRUE;
++}
++
++static LONGLONG perf_now(void)
++{
++    LARGE_INTEGER value;
++
++    if (!perf_enabled) return 0;
++    QueryPerformanceCounter( &value );
++    return value.QuadPart;
++}
++
++static void perf_commit( LONGLONG started )
++{
++    LONGLONG now, spent;
++    char line[384];
++    DWORD len, written;
++    double ms;
++
++    if (!perf_enabled) return;
++    EnterCriticalSection( &perf.cs );
++    now = perf_now();
++    spent = now - started;
++    if (!perf.start) perf.start = started;
++    perf.total += spent;
++    if (spent > perf.longest) perf.longest = spent;
++    ++perf.commits;
++    if (now - perf.start >= perf.frequency)
++    {
++        ms = 1000.0 / perf.frequency;
++        len = sprintf( line, "pid %lu: %.1f s, commits %u, busy %.1f ms, longest %.1f, draw %.1f, wait+copy %.1f, "
++                "show %.1f, layers drawn %u, kept %u, unknown %u, shown %u (partial %u), equal %u, changed %.2f Mpx\r\n",
++                GetCurrentProcessId(), (now - perf.start) * ms / 1000.0, perf.commits, perf.total * ms, perf.longest * ms,
++                perf.draw * ms, perf.wait * ms, perf.show * ms, perf.drawn, perf.kept, perf.unknown,
++                perf.shown, perf.partial, perf.equal, perf.changed / 1e6 );
++        WriteFile( perf.file, line, len, &written, NULL );
++        perf.start = perf.total = perf.longest = perf.draw = perf.wait = perf.show = 0;
++        perf.commits = perf.drawn = perf.kept = perf.unknown = perf.shown = perf.partial = perf.equal = 0;
++        perf.changed = 0.0;
++    }
++    LeaveCriticalSection( &perf.cs );
++}
++
++/* Images kept in memory by all the layers.  Office is a 32-bit program, so there is a limit. */
++#ifdef _WIN64
++#define PRESENT_BYTES_MAX (512 * 1024 * 1024)
++#else
++#define PRESENT_BYTES_MAX (160 * 1024 * 1024)
++#endif
++static LONG present_bytes;
++
++static void desktop_window_target_free_present( struct desktop_window_target *target )
++{
++    BITMAP info;
++
++    if (target->present_dib && GetObjectW( target->present_dib, sizeof(info), &info ))
++        InterlockedExchangeAdd( &present_bytes, -(info.bmWidth * info.bmHeight * 4) );
++    if (target->present_old) SelectObject( target->present_dc, target->present_old );
++    if (target->present_dib) DeleteObject( target->present_dib );
++    if (target->present_dc) DeleteDC( target->present_dc );
++    free( target->row );
++    target->present_old = NULL;
++    target->present_dib = NULL;
++    target->present_dc = NULL;
++    target->present_pixels = NULL;
++    target->row = NULL;
++    target->present_valid = FALSE;
++}
++
++/* Makes room by forgetting the images of the layers that were not shown for the longest time. */
++static void free_old_presents( struct desktop_window_target *current, LONG needed )
++{
++    struct desktop_window_target *target, *oldest;
++
++    EnterCriticalSection( &layer_cs );
++    while (present_bytes + needed > PRESENT_BYTES_MAX)
++    {
++        oldest = NULL;
++        LIST_FOR_EACH_ENTRY( target, &layer_targets, struct desktop_window_target, layer_entry )
++        {
++            if (target == current || !target->present_dib || target->rendering) continue;
++            if (!oldest || (LONG)(target->present_time - oldest->present_time) < 0) oldest = target;
++        }
++        if (!oldest || !TryEnterCriticalSection( &oldest->render_cs )) break;
++        desktop_window_target_free_present( oldest );
++        LeaveCriticalSection( &oldest->render_cs );
++    }
++    LeaveCriticalSection( &layer_cs );
++}
++
++static HRESULT desktop_window_target_create_present( struct desktop_window_target *target )
++{
++    BITMAPINFO info = {{0}};
++    LONG bytes = target->width * target->height * 4;
++
++    if (target->present_dib) return S_OK;
++    free_old_presents( target, bytes );
++    if (!(target->present_dc = CreateCompatibleDC( NULL ))) return E_OUTOFMEMORY;
++    info.bmiHeader.biSize = sizeof(info.bmiHeader);
++    info.bmiHeader.biWidth = target->width;
++    info.bmiHeader.biHeight = -(LONG)target->height;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    info.bmiHeader.biCompression = BI_RGB;
++    target->present_dib = CreateDIBSection( target->present_dc, &info, DIB_RGB_COLORS,
++            (void **)&target->present_pixels, NULL, 0 );
++    if (target->present_dib) InterlockedExchangeAdd( &present_bytes, bytes );
++    target->row = malloc( target->width * 4 );
++    if (target->present_dib) target->present_old = SelectObject( target->present_dc, target->present_dib );
++    if (!target->present_dib || !target->row || !target->present_old || target->present_old == HGDI_ERROR)
++    {
++        target->present_old = NULL;
++        desktop_window_target_free_present( target );
++        return E_OUTOFMEMORY;
++    }
++    target->present_valid = FALSE;
++    return S_OK;
++}
++
++/* Shows the kept image.  Without a changed area the whole layer is shown. */
++static HRESULT desktop_window_target_show( struct desktop_window_target *target, const RECT *changed )
++{
++    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
++    SIZE size = {(LONG)target->width, (LONG)target->height};
++    POINT source = {0, 0};
++    UPDATELAYEREDWINDOWINFO info = {sizeof(info)};
++    LONGLONG started = perf_now();
++    HRESULT hr;
++
++    info.psize = &size;
++    info.hdcSrc = target->present_dc;
++    info.pptSrc = &source;
++    info.pblend = &blend;
++    info.dwFlags = ULW_ALPHA;
++    info.prcDirty = changed;
++    target->present_time = GetTickCount();
++    if (!changed) target->present_full = target->present_time;
++    if (!UpdateLayeredWindowIndirect( target->render_hwnd, &info ))
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        return SUCCEEDED(hr) ? E_FAIL : hr;
++    }
++    perf.show += perf_now() - started;
++    ++perf.shown;
++    if (changed) ++perf.partial;
++    return S_OK;
++}
++
++/* Queues the copy of the drawn frame to memory that the CPU can read. */
++static HRESULT desktop_window_target_queue_present( struct desktop_window_target *target )
+ {
+     D2D1_BITMAP_PROPERTIES1 properties = {0};
+-    LONGLONG t0;
+     HRESULT hr;
+ 
+     if (!target->readback_bitmap)
+@@ -13770,162 +14186,228 @@
+                 (D2D1_SIZE_U){target->width, target->height}, NULL, 0,
+                 &properties, &target->readback_bitmap ))) return hr;
+     }
+-    t0 = ui_perf_now();
+-    if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap( target->readback_bitmap, NULL,
+-            (ID2D1Bitmap *)target->render_snapshot, NULL ))) return hr;
+-    ui_perf_add( UI_PERF_READBACK, t0 );
+-    return S_OK;
++    return ID2D1Bitmap1_CopyFromBitmap( target->readback_bitmap, NULL,
++            (ID2D1Bitmap *)target->render_bitmap, NULL );
+ }
+ 
+-static void desktop_window_target_release_ulw( struct desktop_window_target *target )
++/* Number of leading pixels known to be equal; the caller looks at the rest one by one. */
++#if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__)
++static __attribute__((target("sse2"))) UINT row_skip_equal( const BYTE *row, const BYTE *previous, UINT width )
+ {
+-    if (target->ulw_dc && target->ulw_previous) SelectObject( target->ulw_dc, target->ulw_previous );
+-    if (target->ulw_bitmap) DeleteObject( target->ulw_bitmap );
+-    if (target->ulw_dc) DeleteDC( target->ulw_dc );
+-    target->ulw_dc = NULL;
+-    target->ulw_bitmap = NULL;
+-    target->ulw_previous = NULL;
+-}
++    UINT x;
+ 
+-/* Put the frame prepared by desktop_window_target_present_prepare() on the layer window. This is the
+- * only call that touches the layer window, so a commit that renders on thread pool threads runs it on
+- * the thread that owns the window: calling the window driver from several threads at once, for windows
+- * that belong to another thread, deadlocked with the loader lock when that thread was leaving. */
+-static HRESULT desktop_window_target_present_apply( struct desktop_window_target *target )
++    for (x = 0; x + 32 <= width; x += 32)
++    {
++        const __m128i *a = (const __m128i *)(row + x * 4), *b = (const __m128i *)(previous + x * 4);
++        __m128i diff = _mm_xor_si128( _mm_loadu_si128( a ), _mm_loadu_si128( b ) );
++        UINT i;
++
++        for (i = 1; i < 8; ++i)
++            diff = _mm_or_si128( diff, _mm_xor_si128( _mm_loadu_si128( a + i ), _mm_loadu_si128( b + i ) ) );
++        if (_mm_movemask_epi8( _mm_cmpeq_epi32( diff, _mm_setzero_si128() ) ) != 0xffff) break;
++    }
++    return x;
++}
++#else
++static UINT row_skip_equal( const BYTE *row, const BYTE *previous, UINT width )
+ {
+-    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+-    SIZE size = {(LONG)target->width, (LONG)target->height};
+-    POINT source = {0, 0};
+-    LONGLONG t0 = ui_perf_now();
+-    HRESULT hr = S_OK;
++    UINT x, i;
+ 
+-    if (!UpdateLayeredWindow( target->render_hwnd, NULL, NULL, &size,
+-            target->ulw_dc, &source, 0, &blend, ULW_ALPHA ))
++    for (x = 0; x + 32 <= width; x += 32)
+     {
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
+-        if (SUCCEEDED(hr)) hr = E_FAIL;
++        const ULONG64 *a = (const ULONG64 *)(row + x * 4), *b = (const ULONG64 *)(previous + x * 4);
++        ULONG64 diff = 0;
++
++        for (i = 0; i < 16; ++i) diff |= a[i] ^ b[i];
++        if (diff) break;
+     }
+-    ui_perf_add( UI_PERF_ULW, t0 );
+-    desktop_window_target_release_ulw( target );
+-    return hr;
++    return x;
+ }
++#endif
+ 
+-/* Read the frame queued by desktop_window_target_present_start() into a DIB section. */
+-static HRESULT desktop_window_target_present_prepare( struct desktop_window_target *target )
++/* First and one past the last pixel that differ in a row, or FALSE for equal rows. */
++static BOOL row_find_changes( const BYTE *row, const BYTE *previous, UINT width, UINT *left, UINT *right )
++{
++    const DWORD *a = (const DWORD *)row, *b = (const DWORD *)previous;
++    UINT first = row_skip_equal( row, previous, width ), last = width;
++
++    while (first < width && a[first] == b[first]) ++first;
++    if (first == width) return FALSE;
++    while (a[last - 1] == b[last - 1]) --last;
++    *left = first;
++    *right = last;
++    return TRUE;
++}
++
++/* Reads the frame, notes where it differs from the previous one and shows only that area. */
++static HRESULT desktop_window_target_finish_present( struct desktop_window_target *target, BOOL force )
+ {
+-    D2D1_MAPPED_RECT mapped;
+-    BITMAPINFO info = {{0}};
+-    HGDIOBJ previous = NULL;
+-    HBITMAP bitmap = NULL;
+-    HDC dc = NULL;
+-    BYTE *pixels;
+     SIZE_T stride = (SIZE_T)target->width * 4;
+-    UINT y;
+-    LONGLONG t0;
++    LONGLONG started = perf_now();
++    D2D1_MAPPED_RECT mapped;
++    RECT changed = {0};
++    UINT y, left, right;
+     HRESULT hr;
+ 
+-    t0 = ui_perf_now();
+-    hr = E_OUTOFMEMORY;
+-    if (!(dc = CreateCompatibleDC( NULL ))) goto done;
+-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+-    info.bmiHeader.biWidth = target->width;
+-    info.bmiHeader.biHeight = -(LONG)target->height;
+-    info.bmiHeader.biPlanes = 1;
+-    info.bmiHeader.biBitCount = 32;
+-    info.bmiHeader.biCompression = BI_RGB;
+-    if (!(bitmap = CreateDIBSection( dc, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0 ))) goto done;
+-    if (!(previous = SelectObject( dc, bitmap )) || previous == HGDI_ERROR)
++    if (FAILED(hr = desktop_window_target_create_present( target ))) return hr;
++    if (FAILED(hr = ID2D1Bitmap1_Map( target->readback_bitmap, D2D1_MAP_OPTIONS_READ, &mapped ))) return hr;
++    if (!target->present_valid)
+     {
+-        previous = NULL;
+-        hr = E_FAIL;
+-        goto done;
++        for (y = 0; y < target->height; ++y)
++            memcpy( target->present_pixels + y * stride, mapped.bits + (SIZE_T)y * mapped.pitch, stride );
++        force = TRUE;
+     }
+-    ui_perf_add( UI_PERF_DIB, t0 );
+-    t0 = ui_perf_now();
+-    if (FAILED(hr = ID2D1Bitmap1_Map( target->readback_bitmap, D2D1_MAP_OPTIONS_READ, &mapped ))) goto done;
+-    for (y = 0; y < target->height; ++y)
+-        memcpy( pixels + y * stride, mapped.bits + (SIZE_T)y * mapped.pitch, stride );
+-    if (FAILED(hr = ID2D1Bitmap1_Unmap( target->readback_bitmap ))) goto done;
+-    ui_perf_add( UI_PERF_MAP_COPY, t0 );
+-    target->ulw_dc = dc;
+-    target->ulw_bitmap = bitmap;
+-    target->ulw_previous = previous;
+-    return S_OK;
++    else for (y = 0; y < target->height; ++y)
++    {
++        BYTE *previous = target->present_pixels + y * stride;
+ 
+-done:
+-    if (previous) SelectObject( dc, previous );
+-    if (bitmap) DeleteObject( bitmap );
+-    if (dc) DeleteDC( dc );
++        /* The mapped memory can be uncached: read it only once, in order. */
++        memcpy( target->row, mapped.bits + (SIZE_T)y * mapped.pitch, stride );
++        if (!row_find_changes( target->row, previous, target->width, &left, &right )) continue;
++        memcpy( previous + left * 4, target->row + left * 4, (right - left) * 4 );
++        if (changed.bottom)
++        {
++            changed.left = min( changed.left, (LONG)left );
++            changed.right = max( changed.right, (LONG)right );
++        }
++        else
++        {
++            changed.left = left;
++            changed.top = y;
++            changed.right = right;
++        }
++        changed.bottom = y + 1;
++    }
++    target->present_valid = TRUE;
++    hr = ID2D1Bitmap1_Unmap( target->readback_bitmap );
++    perf.wait += perf_now() - started;
++    if (FAILED(hr)) return hr;
++
++    if (force) perf.changed += (double)target->width * target->height;
++    else perf.changed += (double)(changed.right - changed.left) * (changed.bottom - changed.top);
++    /* Now and then the whole layer is shown, in case that the window lost its content. */
++    if (force || GetTickCount() - target->present_full >= 2000) hr = desktop_window_target_show( target, NULL );
++    else if (changed.bottom) hr = desktop_window_target_show( target, &changed );
++    else ++perf.equal;
++    if (present_bytes > PRESENT_BYTES_MAX) desktop_window_target_free_present( target );
+     return hr;
+ }
+ 
+-/* Read the frame queued by desktop_window_target_present_start() and put it on the layer window. */
+-static HRESULT desktop_window_target_present_finish( struct desktop_window_target *target )
++struct queued_target
+ {
+-    HRESULT hr;
++    struct desktop_window_target *target;
++    UINT width, height;
++    BOOL placed;            /* the layer is where it belongs and can be drawn */
++    BOOL queued, force;
++};
+ 
+-    if (FAILED(hr = desktop_window_target_present_prepare( target ))) return hr;
+-    return desktop_window_target_present_apply( target );
++/* A layer covers the client area of its window, above or below all the other children.  With more
++ * than one on the same side, the last one is the outermost. */
++static BOOL desktop_window_target_in_place( const struct queued_target *targets, UINT count, UINT index )
++{
++    const struct desktop_window_target *target = targets[index].target;
++    UINT i, direction = target->topmost ? GW_HWNDPREV : GW_HWNDNEXT;
++    POINT origin = {0, 0};
++    RECT rect;
++    HWND hwnd;
++
++    if (!(GetWindowLongW( target->render_hwnd, GWL_STYLE ) & WS_VISIBLE)) return FALSE;
++    if (!GetWindowRect( target->render_hwnd, &rect ) || !ClientToScreen( target->hwnd, &origin )) return FALSE;
++    if (rect.left != origin.x || rect.top != origin.y || rect.right - rect.left != targets[index].width ||
++            rect.bottom - rect.top != targets[index].height) return FALSE;
++    for (hwnd = GetWindow( target->render_hwnd, direction ); hwnd; hwnd = GetWindow( hwnd, direction ))
++    {
++        for (i = index + 1; i < count; ++i)
++            if (targets[i].target->render_hwnd == hwnd && targets[i].target->topmost == target->topmost) break;
++        if (i == count) return FALSE;
++    }
++    return TRUE;
+ }
+ 
+-static HRESULT desktop_window_target_present( struct desktop_window_target *target )
++static HRESULT desktop_window_target_place( struct queued_target *targets, UINT count, UINT index )
+ {
++    struct desktop_window_target *target = targets[index].target;
++    HWND after = target->topmost ? HWND_TOP : HWND_BOTTOM;
++    RECT client;
+     HRESULT hr;
++    UINT i;
+ 
+-    if (FAILED(hr = desktop_window_target_present_start( target ))) return hr;
+-    return desktop_window_target_present_finish( target );
++    if (!IsWindow( target->hwnd ) || !IsWindow( target->render_hwnd ) ||
++            GetParent( target->render_hwnd ) != target->hwnd) return S_FALSE;
++    if (!target->root)
++    {
++        if (GetWindowLongW( target->render_hwnd, GWL_STYLE ) & WS_VISIBLE)
++            ShowWindowAsync( target->render_hwnd, SW_HIDE );
++        return S_FALSE;
++    }
++    GetClientRect( target->hwnd, &client );
++    targets[index].width = max( 1, client.right - client.left );
++    targets[index].height = max( 1, client.bottom - client.top );
++    targets[index].placed = TRUE;
++    for (i = 0; i < index; ++i) if (targets[i].target->hwnd == target->hwnd) break;
++    if (desktop_window_target_in_place( targets, count, index ))
++    {
++        /* Nothing to move, but another window can have come between: the driver checks the order of
++         * the layers of a window when one of them is positioned, and not more often than this. */
++        if (i < index || GetTickCount() - target->checked < 400) return S_OK;
++        target->checked = GetTickCount();
++        SetWindowPos( target->render_hwnd, 0, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE |
++                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS );
++        return S_OK;
++    }
++    targets[index].force = TRUE;
++    /* Never put a layer above one that goes over it, not even for a moment. */
++    if (target->topmost) for (i = index + 1; i < count; ++i)
++    {
++        if (!targets[i].placed || !targets[i].target->topmost || targets[i].target->hwnd != target->hwnd) continue;
++        after = targets[i].target->render_hwnd;
++        break;
++    }
++    if (SetWindowPos( target->render_hwnd, after, 0, 0, targets[index].width, targets[index].height,
++            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS )) return S_OK;
++    hr = HRESULT_FROM_WIN32( GetLastError() );
++    return SUCCEEDED(hr) ? E_FAIL : hr;
+ }
+ 
+-/* With defer set the frame is only queued for readback and target->present_pending is set: the caller
+- * must call desktop_window_target_render_end() while still holding the target. This lets the GPU work
+- * on every layer of a commit while the CPU keeps drawing, instead of waiting for each layer in turn. */
+-static HRESULT desktop_window_target_render_locked( struct desktop_window_target *target, BOOL defer )
++/* Draws the layer if something in it changed.  When *queued is set, the frame still has to be shown
++ * with desktop_window_target_finish_present(). */
++static HRESULT desktop_window_target_render_locked( struct desktop_window_target *target, UINT width,
++        UINT height, BOOL *queued, BOOL *force )
+ {
+-    struct composition_drawing_surface *source;
++    struct composition_drawing_surface *source = NULL;
+     D2D1_BITMAP_PROPERTIES1 properties = {0};
+-    struct visual_draw_root root;
+     D2D1_MATRIX_3X2_F identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+     D2D1_COLOR_F transparent = {0.0f, 0.0f, 0.0f, 0.0f};
++    struct visual_draw_root root = {target->root, identity, width, height};
++    struct frame_signature before, after;
+     ID3D11Device *d3d_device = NULL;
+     IDXGIDevice *dxgi_device = NULL;
+-    RECT client;
+-    UINT width, height;
++    LONGLONG started = perf_now();
+     const char *stage = "initialization";
+-    LONGLONG t_total = ui_perf_now(), t0;
+     HRESULT hr, draw;
+ 
+-    if (!IsWindow( target->hwnd ) || !IsWindow( target->render_hwnd ) ||
+-            GetParent( target->render_hwnd ) != target->hwnd) return S_FALSE;
+-    if (!target->root)
+-    {
+-        if (target->render_snapshot) ID2D1Bitmap1_Release( target->render_snapshot );
+-        target->render_snapshot = NULL;
+-        ShowWindowAsync( target->render_hwnd, SW_HIDE );
+-        return S_FALSE;
+-    }
+-    source = find_visual_drawing_surface( target->root, 0 );
+-    GetClientRect( target->hwnd, &client );
+-    width = max( 1, client.right - client.left );
+-    height = max( 1, client.bottom - client.top );
+-    stage = "position composition layer";
+-    t0 = ui_perf_now();
+-    if (target->defer_window_calls) target->position_pending = TRUE;
+-    else if (!SetWindowPos( target->render_hwnd, target->topmost ? HWND_TOP : HWND_BOTTOM,
+-            0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS ))
+-    {
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
++    before = frame_signature_create( &root );
++    if (before.valid && target->signature_valid && before.hash == target->signature &&
++            target->frame_valid && target->render_bitmap)
++    {
++        ++perf.kept;
++        stage = "show unchanged frame";
++        if (!*force && GetTickCount() - target->present_full < 5000) return S_OK;
++        if (target->present_valid) hr = desktop_window_target_show( target, NULL );
++        else if (SUCCEEDED(hr = desktop_window_target_queue_present( target ))) *queued = *force = TRUE;
+         goto done;
+     }
+-    ui_perf_add( UI_PERF_POSITION, t0 );
++    target->signature_valid = target->frame_valid = FALSE;
++    source = find_visual_drawing_surface( target->root, 0 );
+     if (source && target->render_device && target->render_device != source->device)
+         desktop_window_target_reset_renderer( target );
+     if (target->render_bitmap && (target->width != width || target->height != height))
+     {
+         ID2D1DeviceContext_SetTarget( target->render_context, NULL );
+         ID2D1Bitmap1_Release( target->render_bitmap );
+-        if (target->render_snapshot) ID2D1Bitmap1_Release( target->render_snapshot );
+         if (target->readback_bitmap) ID2D1Bitmap1_Release( target->readback_bitmap );
+-        target->render_bitmap = target->render_snapshot = target->readback_bitmap = NULL;
++        target->render_bitmap = target->readback_bitmap = NULL;
++        desktop_window_target_free_present( target );
+     }
+     if (!target->render_device)
+     {
+@@ -13952,12 +14434,12 @@
+         if (FAILED(hr = ID2D1Device_CreateDeviceContext( target->render_device,
+                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &target->render_context ))) goto done;
+     }
+-    properties.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+-    properties.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+-    properties.dpiX = properties.dpiY = 96.0f;
+     if (!target->render_bitmap)
+     {
+         stage = "create render bitmap";
++        properties.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        properties.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++        properties.dpiX = properties.dpiY = 96.0f;
+         properties.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+         if (FAILED(hr = ID2D1DeviceContext_CreateBitmap( target->render_context,
+                 (D2D1_SIZE_U){width, height}, NULL, 0, &properties, &target->render_bitmap ))) goto done;
+@@ -13966,56 +14448,31 @@
+     }
+     ID2D1DeviceContext_SetTarget( target->render_context, (ID2D1Image *)target->render_bitmap );
+     ID2D1DeviceContext_SetTransform( target->render_context, &identity );
+-    t0 = ui_perf_now();
+     ID2D1DeviceContext_BeginDraw( target->render_context );
+     ID2D1DeviceContext_Clear( target->render_context, &transparent );
+-    root.visual = target->root;
+-    root.base = identity;
+-    root.width = width;
+-    root.height = height;
+     draw = draw_composition_visual( target->render_context, &root, target->root, width, height, 1.0f, 0 );
+     stage = "end draw";
+     hr = ID2D1DeviceContext_EndDraw( target->render_context, NULL, NULL );
+-    ui_perf_add( UI_PERF_DRAW, t0 );
+     if (SUCCEEDED(hr)) hr = draw;
+     if (FAILED(hr)) goto done;
+-    stage = "retain committed frame";
+-    if (!target->render_snapshot)
+-    {
+-        properties.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+-        hr = ID2D1DeviceContext_CreateBitmap( target->render_context, (D2D1_SIZE_U){width, height},
+-                NULL, 0, &properties, &target->render_snapshot );
+-        if (FAILED(hr)) goto done;
+-    }
+-    t0 = ui_perf_now();
+-    if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap( target->render_snapshot, NULL,
+-            (ID2D1Bitmap *)target->render_bitmap, NULL ))) goto done;
+-    ui_perf_add( UI_PERF_SNAPSHOT, t0 );
+-    stage = "present";
+-    if (defer)
+-    {
+-        if (SUCCEEDED(hr = desktop_window_target_present_start( target )))
+-        {
+-            target->present_pending = TRUE;
+-            target->perf_start = t_total;
+-        }
+-    }
+-    else
+-    {
+-        hr = desktop_window_target_present( target );
+-        if (SUCCEEDED(hr) && ui_perf_enabled())
+-        {
+-            ui_perf_add( UI_PERF_TOTAL, t_total );
+-            ui_perf_layer( width, height, t_total );
+-            InterlockedIncrement( &ui_perf.frames );
+-            ui_perf_report();
+-        }
+-    }
++    target->frame_valid = TRUE;
++    ++perf.drawn;
++    /* Something that moved while it was drawn is drawn again next time. */
++    if (before.valid)
++    {
++        after = frame_signature_create( &root );
++        target->signature_valid = after.valid && after.hash == before.hash;
++        target->signature = before.hash;
++    }
++    else ++perf.unknown;
++    stage = "queue present";
++    if (SUCCEEDED(hr = desktop_window_target_queue_present( target ))) *queued = TRUE;
+ 
+ done:
+     if (source) ICompositionDrawingSurface_Release( &source->ICompositionDrawingSurface_iface );
+     if (dxgi_device) IDXGIDevice_Release( dxgi_device );
+     if (d3d_device) ID3D11Device_Release( d3d_device );
++    perf.draw += perf_now() - started;
+     if (FAILED(hr))
+     {
+         ERR( "render failed at %s, hr %#lx.\n", stage, hr );
+@@ -14024,110 +14481,42 @@
+     return hr;
+ }
+ 
+-/* First half of a commit for one layer. When *pending is set the layer is still held (render_cs and the
+- * rendering flag) and desktop_window_target_render_end() must be called for it. */
+-static HRESULT desktop_window_target_render_begin( struct desktop_window_target *target, BOOL *pending,
+-                                                   BOOL defer_window_calls )
++static HRESULT desktop_window_target_render( struct queued_target *entry )
+ {
++    struct desktop_window_target *target = entry->target;
+     HRESULT hr = S_FALSE;
+ 
+-    *pending = FALSE;
+     EnterCriticalSection( &target->render_cs );
+     if (!target->rendering)
+     {
+-        target->rendering = TRUE;
+-        target->present_pending = FALSE;
+-        target->defer_window_calls = defer_window_calls;
+-        target->position_pending = FALSE;
+-        target->apply_pending = FALSE;
+-        hr = desktop_window_target_render_locked( target, TRUE );
+-        if (target->present_pending)
++        if (entry->placed && target->root)
+         {
+-            *pending = TRUE;
+-            return hr;
++            target->rendering = TRUE;
++            hr = desktop_window_target_render_locked( target, entry->width, entry->height,
++                    &entry->queued, &entry->force );
++            if (!entry->queued) target->rendering = FALSE;
++        }
++        else if (!target->root)
++        {
++            desktop_window_target_free_present( target );
++            target->frame_valid = target->signature_valid = FALSE;
+         }
+-        target->rendering = FALSE;
+     }
+     LeaveCriticalSection( &target->render_cs );
+     return hr;
+ }
+ 
+-static HRESULT desktop_window_target_render_end( struct desktop_window_target *target )
++static HRESULT desktop_window_target_finish( struct desktop_window_target *target, BOOL force )
+ {
+     HRESULT hr;
+ 
+-    hr = desktop_window_target_present_finish( target );
+-    target->present_pending = FALSE;
+-    if (FAILED(hr))
+-    {
+-        ERR( "render failed at present, hr %#lx.\n", hr );
+-        desktop_window_target_reset_renderer( target );
+-    }
+-    else if (ui_perf_enabled())
+-    {
+-        ui_perf_add( UI_PERF_TOTAL, target->perf_start );
+-        ui_perf_layer( target->width, target->height, target->perf_start );
+-        InterlockedIncrement( &ui_perf.frames );
+-        ui_perf_report();
+-    }
+-    target->rendering = FALSE;
+-    LeaveCriticalSection( &target->render_cs );
+-    return hr;
+-}
+-
+-/* Pool thread half of the end of a commit: the layer stays marked as rendering, but render_cs is
+- * released here because it must be left by the thread that entered it. The layer window is updated
+- * later by desktop_window_target_render_apply(), on the thread that called Commit. */
+-static HRESULT desktop_window_target_render_end_prepare( struct desktop_window_target *target )
+-{
+-    HRESULT hr = desktop_window_target_present_prepare( target );
+-
+-    target->present_pending = FALSE;
+-    if (FAILED(hr))
+-    {
+-        ERR( "render failed at present, hr %#lx.\n", hr );
+-        desktop_window_target_reset_renderer( target );
+-        target->rendering = FALSE;
+-    }
+-    else target->apply_pending = TRUE;
+-    LeaveCriticalSection( &target->render_cs );
+-    return hr;
+-}
+-
+-/* Calling thread half: position the layer window and put the prepared frame on it. */
+-static HRESULT desktop_window_target_render_apply( struct desktop_window_target *target )
+-{
+-    HRESULT hr = S_OK;
+-
+-    if (target->position_pending)
+-    {
+-        LONGLONG t0 = ui_perf_now();
+-
+-        if (!SetWindowPos( target->render_hwnd, target->topmost ? HWND_TOP : HWND_BOTTOM,
+-                0, 0, target->width, target->height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS ))
+-        {
+-            hr = HRESULT_FROM_WIN32( GetLastError() );
+-            if (SUCCEEDED(hr)) hr = E_FAIL;
+-        }
+-        ui_perf_add( UI_PERF_POSITION, t0 );
+-    }
+-    if (SUCCEEDED(hr)) hr = desktop_window_target_present_apply( target );
+-    else desktop_window_target_release_ulw( target );
+     EnterCriticalSection( &target->render_cs );
+-    target->position_pending = FALSE;
+-    target->apply_pending = FALSE;
+-    if (FAILED(hr))
++    if (FAILED(hr = desktop_window_target_finish_present( target, force || target->repaint_pending )))
+     {
+         ERR( "render failed at present, hr %#lx.\n", hr );
+         desktop_window_target_reset_renderer( target );
+     }
+-    else if (ui_perf_enabled())
+-    {
+-        ui_perf_add( UI_PERF_TOTAL, target->perf_start );
+-        ui_perf_layer( target->width, target->height, target->perf_start );
+-        InterlockedIncrement( &ui_perf.frames );
+-        ui_perf_report();
+-    }
++    target->repaint_pending = FALSE;
+     target->rendering = FALSE;
+     LeaveCriticalSection( &target->render_cs );
+     return hr;
+@@ -14138,10 +14527,13 @@
+     HRESULT hr;
+ 
+     EnterCriticalSection( &target->render_cs );
+-    if (!target->rendering && target->render_snapshot && IsWindow( target->render_hwnd ))
++    if (target->rendering) target->repaint_pending = TRUE;
++    else if (target->frame_valid && IsWindow( target->render_hwnd ))
+     {
+         target->rendering = TRUE;
+-        hr = desktop_window_target_present( target );
++        if (target->present_valid) hr = desktop_window_target_show( target, NULL );
++        else if (SUCCEEDED(hr = desktop_window_target_queue_present( target )))
++            hr = desktop_window_target_finish_present( target, TRUE );
+         if (FAILED(hr)) WARN( "composition layer repaint failed, hr %#lx.\n", hr );
+         target->rendering = FALSE;
+     }
+@@ -14393,6 +14785,7 @@
+     if (!impl->bitmap) return S_OK;
+     if (impl->virtual) hr = drawing_surface_update_tiles( impl );
+     else hr = drawing_surface_publish_bitmap( impl );
++    drawing_surface_changed( impl );
+     if (SUCCEEDED(hr)) compositor_notify_commit_needed( impl_from_ICompositor( impl->compositor ) );
+     return hr;
+ }
+@@ -14412,6 +14805,7 @@
+     }
+     else if (size.cx <= 0 || size.cy <= 0) return E_INVALIDARG;
+     if (impl->drawing) return D2DERR_WRONG_STATE;
++    drawing_surface_changed( impl );
+     if (impl->virtual)
+     {
+         if (!(bounds = CreateRectRgn( 0, 0, size.cx, size.cy ))) return E_OUTOFMEMORY;
+@@ -14439,6 +14833,7 @@
+     }
+     impl->size.Width = size.cx;
+     impl->size.Height = size.cy;
++    drawing_surface_changed( impl );
+     return S_OK;
+ }
+ 
+@@ -14469,6 +14864,7 @@
+     if (!impl->context || (impl->virtual ? list_empty( &impl->tiles ) : !impl->bitmap || !impl->committed_bitmap))
+         return S_OK;
+     hr = drawing_surface_scroll( impl, &destination, offset_x, offset_y );
++    drawing_surface_changed( impl );
+     if (SUCCEEDED(hr)) compositor_notify_commit_needed( impl_from_ICompositor( impl->compositor ) );
+     else ERR( "scroll failed, hr %#lx.\n", hr );
+     return hr;
+@@ -14628,6 +15024,7 @@
+     impl->compositor = impl_from_ICompositionGraphicsDevice( iface )->compositor;
+     ICompositor_AddRef( impl->compositor );
+     list_init( &impl->tiles );
++    drawing_surface_changed( impl );
+     impl->size = pixels;
+     impl->format = format;
+     impl->mode = mode;
+@@ -14772,6 +15169,7 @@
+     impl->compositor = device->compositor;
+     ICompositor_AddRef( impl->compositor );
+     list_init( &impl->tiles );
++    drawing_surface_changed( impl );
+     impl->size.Width = pixels.Width;
+     impl->size.Height = pixels.Height;
+     impl->format = format;
+@@ -15356,169 +15754,60 @@
+     return S_OK;
+ }
+ 
+-struct commit_task
+-{
+-    struct desktop_window_target *target;
+-    HANDLE done_event;
+-    LONG *pending;
+-    HRESULT hr;
+-    BOOL apply;
+-};
+-
+-static HRESULT commit_render_target( struct desktop_window_target *target )
+-{
+-    BOOL pending;
+-    HRESULT hr = desktop_window_target_render_begin( target, &pending, FALSE );
+-
+-    if (pending)
+-    {
+-        HRESULT end = desktop_window_target_render_end( target );
+-        if (SUCCEEDED(hr)) hr = end;
+-    }
+-    return hr;
+-}
+-
+-static void CALLBACK commit_render_work( PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work )
+-{
+-    struct commit_task *task = context;
+-    HANDLE event = task->done_event;
+-    LONG *pending = task->pending;
+-
+-    BOOL held;
+-    HRESULT hr = desktop_window_target_render_begin( task->target, &held, TRUE );
+-
+-    /* Only the drawing and the readback happen here. The layer window is updated by the thread that
+-     * called Commit, see desktop_window_target_render_apply(). */
+-    if (held)
+-    {
+-        HRESULT end = desktop_window_target_render_end_prepare( task->target );
+-        if (SUCCEEDED(hr)) hr = end;
+-        task->apply = SUCCEEDED(end);
+-    }
+-    task->hr = hr;
+-    if (!InterlockedDecrement( pending )) SetEvent( event );
+-}
+-
+-/* WINE_UI_SERIAL=1 renders the layers one after the other on the calling thread. */
+-static BOOL commit_parallel_enabled( void )
+-{
+-    static LONG state;
+-
+-    if (!state)
+-        InterlockedCompareExchange( &state, GetEnvironmentVariableA( "WINE_UI_SERIAL", NULL, 0 ) ? 2 : 1, 0 );
+-    return state == 1;
+-}
+-
+-/* WINE_UI_PERF: how long a commit takes and how long the caller leaves between two commits. */
+-static void ui_perf_commit_report( LONGLONG start, LONGLONG end )
+-{
+-    static LONGLONG last_end, inside, between, count, report_tick;
+-    LONGLONG now = GetTickCount64(), old, n, in, bt;
+-    LARGE_INTEGER freq;
+-
+-    if (!ui_perf_enabled()) return;
+-    if (last_end) InterlockedExchangeAdd64( &between, start - last_end );
+-    InterlockedExchangeAdd64( &inside, end - start );
+-    InterlockedIncrement64( &count );
+-    last_end = end;
+-    old = report_tick;
+-    if (!old) { InterlockedCompareExchange64( &report_tick, now, 0 ); return; }
+-    if (now - old < 2000 || InterlockedCompareExchange64( &report_tick, now, old ) != old) return;
+-    QueryPerformanceFrequency( &freq );
+-    n = count; InterlockedExchangeAdd64( &count, -n );
+-    in = inside; InterlockedExchangeAdd64( &inside, -in );
+-    bt = between; InterlockedExchangeAdd64( &between, -bt );
+-    if (n) wine_dbg_printf( "ui-commit: %I64d commits in 2 s | ms inside commit %.1f | ms between commits %.1f | thread %04lx\n",
+-            n, in * 1000.0 / freq.QuadPart / n, bt * 1000.0 / freq.QuadPart / n, GetCurrentThreadId() );
+-}
+-
+ static HRESULT WINAPI compositor_controller_Commit( ICompositorController *iface )
+ {
+     struct compositor *compositor = impl_from_ICompositor(
+             impl_from_ICompositorController( iface )->compositor );
++    struct queued_target *targets = NULL;
+     struct desktop_window_target *target;
+-    struct commit_task tasks[64];
+-    PTP_WORK works[64] = {0};
+-    unsigned int i, count = 0;
+-    BOOL rendered = FALSE, parallel = commit_parallel_enabled();
+-    HRESULT hr, result = S_OK;
+-    HANDLE done_event = NULL;
+-    LONG pending = 1;
+-    LONGLONG commit_start = ui_perf_now();
++    UINT i, count = 0, done = 0;
++    HRESULT hr, ret = S_OK;
++    BOOL rendered = FALSE;
++    LONGLONG started;
+ 
+     FIXME( "iface %p.\n", iface );
+     ui_scroll_trace( "commit\n" );
+-    if (parallel && !(done_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) parallel = FALSE;
+-    /* Every layer has its own D3D and D2D device, so the layers are independent: render them on
+-     * thread pool threads. The layer windows belong to this thread, so while waiting it must keep
+-     * answering sent messages, or a pool thread that sends one to a layer window would never return. */
++    InitOnceExecuteOnce( &perf_once, perf_init, NULL, NULL );
++    started = perf_now();
++    LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_window_target, entry ) ++count;
++    if (count && !(targets = calloc( count, sizeof(*targets) ))) return E_OUTOFMEMORY;
++    count = 0;
+     LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_window_target, entry )
+     {
+-        if (count >= ARRAY_SIZE(tasks) || !parallel)
+-        {
+-            hr = commit_render_target( target );
+-            if (hr == S_OK) rendered = TRUE;
+-            else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
+-            continue;
+-        }
+-        tasks[count].target = target;
+-        tasks[count].done_event = done_event;
+-        tasks[count].pending = &pending;
+-        tasks[count].hr = S_FALSE;
+-        tasks[count].apply = FALSE;
+-        InterlockedIncrement( &pending );
+-        if ((works[count] = CreateThreadpoolWork( commit_render_work, &tasks[count], NULL )))
+-        {
+-            SubmitThreadpoolWork( works[count] );
+-        }
+-        else
+-        {
+-            InterlockedDecrement( &pending );
+-            tasks[count].hr = commit_render_target( target );
+-        }
+-        ++count;
++        desktop_window_target_add_ref( target );
++        targets[count++].target = target;
+     }
+-    if (done_event)
++
++    /* From the outermost layer inwards, see desktop_window_target_place(). */
++    for (i = count; i && SUCCEEDED(ret); --i)
++        if (FAILED(hr = desktop_window_target_place( targets, count, i - 1 ))) ret = hr;
++    if (FAILED(ret)) ERR( "failed to place a composition layer, hr %#lx.\n", ret );
++
++    /* Queue the work of every layer first: the GPU goes on while the CPU handles the next layer,
++     * and there is one wait for all of them instead of one for each. */
++    while (SUCCEEDED(ret) && done < count)
+     {
+-        if (InterlockedDecrement( &pending )) /* the creating reference is dropped; wait for the workers */
++        hr = desktop_window_target_render( &targets[done] );
++        ++done;
++        if (hr == S_OK) rendered = TRUE;
++        else if (hr != S_FALSE)
+         {
+-            for (;;)
+-            {
+-                DWORD ret = MsgWaitForMultipleObjectsEx( 1, &done_event, 10000, QS_SENDMESSAGE, 0 );
+-                if (ret == WAIT_OBJECT_0) break;
+-                if (ret == WAIT_OBJECT_0 + 1)
+-                {
+-                    MSG msg;
+-                    PeekMessageW( &msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
+-                }
+-                else if (ret == WAIT_TIMEOUT) ERR( "layers still rendering after 10 seconds, %ld pending.\n", pending );
+-                else break;
+-            }
++            ret = hr;
++            break;
+         }
+-        CloseHandle( done_event );
+     }
+-    for (i = 0; i < count; ++i)
++    for (i = 0; i < done; ++i)
+     {
+-        if (works[i])
+-        {
+-            WaitForThreadpoolWorkCallbacks( works[i], FALSE );
+-            CloseThreadpoolWork( works[i] );
+-        }
+-        hr = tasks[i].hr;
+-        if (tasks[i].apply)
+-        {
+-            HRESULT applied = desktop_window_target_render_apply( tasks[i].target );
+-            if (SUCCEEDED(hr)) hr = applied;
+-        }
+-        if (hr == S_OK) rendered = TRUE;
+-        else if (hr != S_FALSE && SUCCEEDED(result)) result = hr;
++        if (!targets[i].queued) continue;
++        hr = desktop_window_target_finish( targets[i].target, targets[i].force );
++        if (FAILED(hr) && SUCCEEDED(ret)) ret = hr;
+     }
+-    if (FAILED(result)) hr = result;
+-    else if (rendered) hr = S_OK;
+-    else if (compositor->dcomp_device) hr = IDCompositionDevice_Commit( compositor->dcomp_device );
+-    else hr = S_OK;
+-    ui_perf_commit_report( commit_start, ui_perf_now() );
+-    return hr;
++    for (i = 0; i < count; ++i) desktop_window_target_release( targets[i].target );
++    free( targets );
++    perf_commit( started );
++    if (FAILED(ret) || rendered) return ret;
++    if (compositor->dcomp_device) return IDCompositionDevice_Commit( compositor->dcomp_device );
++    return S_OK;
+ }
+ 
+ struct completed_action
+@@ -15909,6 +16198,7 @@
+ 
+ void composition_object_changed( ICompositor *compositor )
+ {
++    InterlockedIncrement64( &object_generation );
+     compositor_notify_commit_needed( impl_from_ICompositor( compositor ) );
+ }
+ 
