@@ -1,0 +1,100 @@
+win32u: less work for each image given to a layered window.
+
+- UpdateLayeredWindow() cleared the area and then blended the image over it with
+  a constant alpha of 255, which is a plain copy done with arithmetic for every
+  pixel.  Copy it, and clear only when the blend fails.  The surface can be
+  shared with the X server, which could show the cleared area.
+- The shape is made from the alpha of every pixel: decide eight opaque or eight
+  transparent pixels at once.
+- A changed area is only good for a surface that has the rest of the image.  When
+  the surface is new, copy everything.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -393,6 +393,19 @@
+ static BYTE shape_from_alpha_mask( UINT32 *bits, UINT32 alpha_mask, UINT32 alpha )
+ {
+     BYTE i, bit, mask = 0;
++
++    if (!alpha)  /* most of a window is either opaque or transparent */
++    {
++        UINT32 any = 0, all = ~0u;
++
++        for (i = 0; i < 8; i++)
++        {
++            any |= bits[i];
++            all &= bits[i];
++        }
++        if (all & alpha_mask) return 0xff;
++        if (!(any & alpha_mask)) return 0;
++    }
+     for (i = 0, bit = 7; i < 8; i++, bit--) mask |= ((bits[i] & alpha_mask) == alpha) << bit;
+     return ~mask;
+ }
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -4703,6 +4703,16 @@
+                     for (x = 0; x < rc->right - rc->left; x++)
+                         dst_ptr[x] = blend_argb_alpha( dst_ptr[x], src_ptr[x], blend.SourceConstantAlpha );
+         }
++        else if (blend.SourceConstantAlpha == 255)  /* a plain copy, used for every layered window */
++        {
++            DWORD mask = src->compression == BI_RGB ? 0 : 0xff000000;
++
++            for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
++            {
++                if (!mask) memmove( dst_ptr, src_ptr, (rc->right - rc->left) * 4 );
++                else for (x = 0; x < rc->right - rc->left; x++) dst_ptr[x] = src_ptr[x] | mask;
++            }
++        }
+         else if (src->compression == BI_RGB)
+             for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
+                 for (x = 0; x < rc->right - rc->left; x++)
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2701,10 +2701,11 @@
+     DWORD swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+     BYTE source_alpha = blend ? blend->SourceConstantAlpha : 0xff;
+     struct window_rects new_rects;
+-    struct window_surface *surface;
++    struct window_surface *surface, *previous = NULL;
+     RECT surface_rect;
+     SIZE offset;
+     BOOL ret = FALSE;
++    WND *win;
+ 
+     if (flags & ~(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE | ULW_EX_NORESIZE) ||
+         !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) ||
+@@ -2750,8 +2751,16 @@
+ 
+     TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
+ 
++    if ((win = get_win_ptr( hwnd )) && win != OBJ_OTHER_PROCESS && win != WND_DESKTOP)
++    {
++        if ((previous = win->surface)) window_surface_add_ref( previous );
++        release_win_ptr( win );
++    }
+     surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
++    /* a new surface is empty, it needs the whole image */
++    if (surface != previous) dirty = NULL;
++    if (previous) window_surface_release( previous );
+     if (!surface) return FALSE;
+ 
+     if (!hdc_src || surface == &dummy_surface)
+@@ -2773,7 +2782,6 @@
+         NtGdiSelectBitmap( hdc, surface->color_bitmap );
+ 
+         if (dirty) intersect_rect( &rect, &rect, dirty );
+-        NtGdiPatBlt( hdc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, BLACKNESS );
+ 
+         src_rect = rect;
+         if (pts_src) OffsetRect( &src_rect, pts_src->x, pts_src->y );
+@@ -2783,6 +2791,7 @@
+                                hdc_src, src_rect.left, src_rect.top, src_rect.right - src_rect.left, src_rect.bottom - src_rect.top,
+                                *(DWORD *)&src_blend, 0 );
+         if (ret) add_bounds_rect( &surface->bounds, &rect );
++        else NtGdiPatBlt( hdc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, BLACKNESS );
+ 
+         NtGdiDeleteObjectApp( hdc );
+         window_surface_unlock( surface );

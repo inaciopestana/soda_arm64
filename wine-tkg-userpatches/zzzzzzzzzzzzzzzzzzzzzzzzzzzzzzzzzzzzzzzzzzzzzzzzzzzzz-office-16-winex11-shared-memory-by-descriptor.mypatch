@@ -1,0 +1,230 @@
+winex11: use MIT-SHM with memory behind a file descriptor.
+
+Android kernels have no System V shared memory, so shmget() fails in a chroot
+and every window image went to the X server through the socket: 9 MB for a full
+screen, copied into the kernel and out of it.  MIT-SHM 1.2 takes a descriptor.
+Use it when shmget() or XShmAttach() fails, with memory of this process or, if
+the server may not map that, with memory of the server.  It is tried once with a
+one pixel image, and XPutImage() stays as the last resort.
+
+WINE_X11_SHM_FD=0 turns it off, 2 asks the server for the memory.
+
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -26,9 +26,14 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <dlfcn.h>
++#include <pthread.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ #include <X11/Xlib.h>
+ #include <X11/Xresource.h>
+@@ -53,6 +58,10 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
+ 
+ 
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 1
++#endif
++
+ #define DST 0   /* Destination drawable */
+ #define SRC 1   /* Source drawable */
+ #define TMP 2   /* Temporary drawable */
+@@ -1606,6 +1615,156 @@
+     return 1;  /* FIXME: should check event contents */
+ }
+ 
++/* Some systems, like Android kernels, have no System V shared memory.  MIT-SHM 1.2 can also use
++ * memory behind a file descriptor.  Neither Xlib nor libXext know about it, libxcb does; the few
++ * functions needed are loaded at run time and the image falls back to XPutImage without them. */
++#define SHMID_FD (-2)
++
++typedef struct { unsigned int sequence; } shm_xcb_cookie_t;
++struct shm_xcb_create_segment_reply { BYTE response_type, nfd; UINT16 sequence; UINT32 length; };
++
++static void *(*pXGetXCBConnection)( Display *display );
++static UINT32 (*pxcb_generate_id)( void *conn );
++static void *(*pxcb_request_check)( void *conn, shm_xcb_cookie_t cookie );
++static shm_xcb_cookie_t (*pxcb_shm_attach_fd_checked)( void *conn, UINT32 shmseg, INT32 fd, UINT8 read_only );
++static shm_xcb_cookie_t (*pxcb_shm_create_segment)( void *conn, UINT32 shmseg, UINT32 size, UINT8 read_only );
++static struct shm_xcb_create_segment_reply *(*pxcb_shm_create_segment_reply)( void *conn, shm_xcb_cookie_t cookie, void **error );
++static int *(*pxcb_shm_create_segment_reply_fds)( void *conn, struct shm_xcb_create_segment_reply *reply );
++
++static enum { SHM_FD_NONE, SHM_FD_CLIENT, SHM_FD_SERVER } shm_fd_mode;
++static pthread_once_t shm_fd_once = PTHREAD_ONCE_INIT;
++
++/* the memory comes from this process */
++static void *map_client_segment( void *conn, UINT32 seg, size_t size )
++{
++    void *ptr, *error;
++    int fd;
++
++    if ((fd = syscall( __NR_memfd_create, "wine-surface", MFD_CLOEXEC )) == -1) return NULL;
++    if (ftruncate( fd, size ) == -1 ||
++        (ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
++    {
++        close( fd );
++        return NULL;
++    }
++    /* libxcb closes the descriptor */
++    if (!(error = pxcb_request_check( conn, pxcb_shm_attach_fd_checked( conn, seg, fd, 1 ) ))) return ptr;
++    free( error );
++    munmap( ptr, size );
++    return NULL;
++}
++
++/* the memory comes from the X server, which may not be allowed to use ours */
++static void *map_server_segment( void *conn, UINT32 seg, size_t size )
++{
++    struct shm_xcb_create_segment_reply *reply;
++    void *ptr = MAP_FAILED, *error = NULL;
++    int *fds;
++
++    reply = pxcb_shm_create_segment_reply( conn, pxcb_shm_create_segment( conn, seg, size, 0 ), &error );
++    if (reply && reply->nfd == 1 && (fds = pxcb_shm_create_segment_reply_fds( conn, reply )))
++    {
++        ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0 );
++        close( fds[0] );
++        if (ptr == MAP_FAILED)
++        {
++            XShmSegmentInfo info = {.shmseg = seg};
++            XShmDetach( gdi_display, &info );
++        }
++    }
++    free( reply );
++    free( error );
++    return ptr == MAP_FAILED ? NULL : ptr;
++}
++
++static void init_shm_fd(void)
++{
++    static const char test[] = "wine";
++    void *x11_xcb, *xcb, *xcb_shm, *conn, *ptr;
++    const char *env = getenv( "WINE_X11_SHM_FD" );
++    int major, minor, mode;
++    XShmSegmentInfo info;
++    Bool pixmaps;
++
++    if (env && !atoi( env )) return;
++    if (!XShmQueryVersion( gdi_display, &major, &minor, &pixmaps ) || major < 1 || (major == 1 && minor < 2)) return;
++    if (!(x11_xcb = dlopen( "libX11-xcb.so.1", RTLD_NOW )) || !(xcb = dlopen( "libxcb.so.1", RTLD_NOW )) ||
++        !(xcb_shm = dlopen( "libxcb-shm.so.0", RTLD_NOW ))) return;
++#define LOAD_FUNCPTR(lib, f) if (!(p##f = dlsym( lib, #f ))) return
++    LOAD_FUNCPTR( x11_xcb, XGetXCBConnection );
++    LOAD_FUNCPTR( xcb, xcb_generate_id );
++    LOAD_FUNCPTR( xcb, xcb_request_check );
++    LOAD_FUNCPTR( xcb_shm, xcb_shm_attach_fd_checked );
++    LOAD_FUNCPTR( xcb_shm, xcb_shm_create_segment );
++    LOAD_FUNCPTR( xcb_shm, xcb_shm_create_segment_reply );
++    LOAD_FUNCPTR( xcb_shm, xcb_shm_create_segment_reply_fds );
++#undef LOAD_FUNCPTR
++    if (!(conn = pXGetXCBConnection( gdi_display ))) return;
++
++    /* Try it: the server must see what is written here. */
++    for (mode = env && atoi( env ) == 2 ? SHM_FD_SERVER : SHM_FD_CLIENT; mode <= SHM_FD_SERVER; mode++)
++    {
++        BOOL works = FALSE;
++        XImage *image;
++        Pixmap pixmap;
++        GC gc;
++
++        info.shmseg = pxcb_generate_id( conn );
++        info.readOnly = True;
++        ptr = mode == SHM_FD_CLIENT ? map_client_segment( conn, info.shmseg, 4096 ) :
++                                      map_server_segment( conn, info.shmseg, 4096 );
++        if (!ptr) continue;
++        info.shmaddr = ptr;
++        info.shmid = SHMID_FD;
++        memcpy( ptr, test, 4 );
++        X11DRV_expect_error( gdi_display, xshm_error_handler, NULL );
++        pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, default_visual.depth );
++        gc = XCreateGC( gdi_display, pixmap, 0, NULL );
++        if ((image = XShmCreateImage( gdi_display, default_visual.visual, default_visual.depth, ZPixmap, ptr, &info, 1, 1 )))
++        {
++            unsigned long expected = XGetPixel( image, 0, 0 ), mask;
++            XImage *copy;
++
++            XShmPutImage( gdi_display, pixmap, gc, image, 0, 0, 0, 0, 1, 1, False );
++            mask = default_visual.red_mask | default_visual.green_mask | default_visual.blue_mask;
++            if ((copy = XGetImage( gdi_display, pixmap, 0, 0, 1, 1, AllPlanes, ZPixmap )))
++            {
++                works = !((XGetPixel( copy, 0, 0 ) ^ expected) & mask);
++                XDestroyImage( copy );
++            }
++            image->data = NULL;
++            XDestroyImage( image );
++        }
++        XFreeGC( gdi_display, gc );
++        XFreePixmap( gdi_display, pixmap );
++        XShmDetach( gdi_display, &info );
++        XSync( gdi_display, False );
++        if (X11DRV_check_error()) works = FALSE;
++        munmap( ptr, 4096 );
++        if (!works) continue;
++        TRACE( "using shared memory from the %s\n", mode == SHM_FD_CLIENT ? "client" : "server" );
++        shm_fd_mode = mode;
++        return;
++    }
++}
++
++static BOOL attach_shm_fd( XImage *image, x11drv_xshm_info_t *shminfo )
++{
++    size_t size = (size_t)image->bytes_per_line * image->height;
++    void *conn, *ptr;
++
++    pthread_once( &shm_fd_once, init_shm_fd );
++    if (shm_fd_mode == SHM_FD_NONE || !(conn = pXGetXCBConnection( gdi_display ))) return FALSE;
++    shminfo->shmseg = pxcb_generate_id( conn );
++    shminfo->readOnly = True;
++    ptr = shm_fd_mode == SHM_FD_CLIENT ? map_client_segment( conn, shminfo->shmseg, size ) :
++                                         map_server_segment( conn, shminfo->shmseg, size );
++    if (!ptr) return FALSE;
++    shminfo->shmaddr = image->data = ptr;
++    shminfo->shmid = SHMID_FD;
++    return TRUE;
++}
++
+ static XImage *create_shm_image( const XVisualInfo *vis, int width, int height, x11drv_xshm_info_t *shminfo )
+ {
+     XImage *image;
+@@ -1616,7 +1775,11 @@
+     if (image->bytes_per_line & 3) goto failed;  /* we need 32-bit alignment */
+ 
+     shminfo->shmid = shmget( IPC_PRIVATE, image->bytes_per_line * height, IPC_CREAT | 0700 );
+-    if (shminfo->shmid == -1) goto failed;
++    if (shminfo->shmid == -1)
++    {
++        if (attach_shm_fd( image, shminfo )) return image;
++        goto failed;
++    }
+ 
+     shminfo->shmaddr = shmat( shminfo->shmid, 0, 0 );
+     if (shminfo->shmaddr != (char *)-1)
+@@ -1637,8 +1800,10 @@
+     }
+     shmctl( shminfo->shmid, IPC_RMID, 0 );
+     shminfo->shmid = -1;
++    if (attach_shm_fd( image, shminfo )) return image;
+ 
+ failed:
++    shminfo->shmid = -1;
+     XDestroyImage( image );
+     return NULL;
+ }
+@@ -1648,7 +1813,8 @@
+     if (shminfo->shmid == -1) return FALSE;
+ 
+     XShmDetach( gdi_display, shminfo );
+-    shmdt( shminfo->shmaddr );
++    if (shminfo->shmid == SHMID_FD) munmap( shminfo->shmaddr, (size_t)image->bytes_per_line * image->height );
++    else shmdt( shminfo->shmaddr );
+ 
+     return TRUE;
+ }
