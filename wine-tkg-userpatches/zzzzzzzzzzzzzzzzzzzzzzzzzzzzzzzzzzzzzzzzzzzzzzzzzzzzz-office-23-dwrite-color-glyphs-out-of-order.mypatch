@@ -1,0 +1,36 @@
+dwrite: find the colors of a glyph also when the font lists its glyphs out of order.
+
+The records of the COLR table should be in the order of their glyphs, and Wine
+looked for them with a binary search.  In the icon fonts of Office
+(OFFSYM*.TTF) they are not in order: 2745 of the 5520 colored icons of the
+regular one were not found.  For those Office draws the plain glyph, in the
+color of the text, which is often a simpler drawing: half of the icons of the
+ribbon and the menus had no color, and the dotted lines of the border icons
+were only some loose dots.
+
+When the binary search finds nothing, look at all the records.
+
+--- a/dlls/dwrite/opentype.c
++++ b/dlls/dwrite/opentype.c
+@@ -3029,6 +3029,21 @@
+     record = bsearch(&glyph, colr->data + offset_baseglyph_records, num_baseglyph_records,
+             sizeof(*record), colr_compare_gid);
+     if (!record)
++    {
++        /* The records should be in the order of their glyphs, but in some fonts they are not. */
++        const struct colr_baseglyph_record *records = (const void *)(colr->data + offset_baseglyph_records);
++        unsigned int i;
++
++        for (i = 0; i < num_baseglyph_records; ++i)
++        {
++            if (GET_BE_WORD(records[i].glyph) == glyph)
++            {
++                record = &records[i];
++                break;
++            }
++        }
++    }
++    if (!record)
+         return S_FALSE;
+ 
+     ret->first_layer = GET_BE_WORD(record->first_layer_index);
