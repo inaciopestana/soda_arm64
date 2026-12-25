@@ -1,0 +1,61 @@
+ntdll: recognize the older fast-forward sequence of ARM64EC functions.
+
+An ARM64EC DLL exports its functions through small x64 thunks which jump to
+the native code.  The call checker follows them, so that a native caller goes
+straight to the native function.  It only knew the sequence of current
+compilers:
+
+    48 8b c4 48 89 58 20 55 5d e9 xx xx xx xx
+
+The DLLs of Office 2108 have an older one:
+
+    48 8b ff 55 48 8b ec 5d 90 e9 xx xx xx xx
+
+so each call from one of them to another went through the emulator, about
+140 ns on a server core instead of 2 ns.
+
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2022,9 +2022,10 @@
+          /* check for fast-forward sequence */
+          "ldr x17, .Lffwd_seq\n\t"
+          "cmp x16, x17\n\t"
+-         "b.ne .Lsyscall\n\t"
++         "b.ne .Lffwd_old\n\t"
++         "ldr x17, .Lffwd_seq + 8\n"
++         ".Lffwd:\n\t"
+          "ldr x16, [x11, #8]\n\t"
+-         "ldr x17, .Lffwd_seq + 8\n\t"
+          "eor x17, x16, x17\n\t"            /* compare only first two bytes */
+          "tst x17, #0xffff\n\t"
+          "b.ne .Lexit\n\t"
+@@ -2032,6 +2033,13 @@
+          "lsr x9, x16, #16\n\t"
+          "add x11, x11, w9, sxtw\n\t"       /* add offset */
+          "ret\n"
++         /* check for the fast-forward sequence of older compilers (modules with a .hexpthk section) */
++         ".Lffwd_old:\n\t"
++         "ldr x17, .Lffwd_old_seq\n\t"
++         "cmp x16, x17\n\t"
++         "b.ne .Lsyscall\n\t"
++         "ldr x17, .Lffwd_old_seq + 8\n\t"
++         "b .Lffwd\n"
+          /* check for syscall sequence */
+          ".Lsyscall:\n\t"
+          "ldr w17, .Lsyscall_seq\n\t"
+@@ -2079,6 +2087,15 @@
+          ".byte 0xe9\n\t"                   /* jmp  arm_code */
+          ".byte 0, 0, 0, 0, 0, 0\n"
+ 
++         ".Lffwd_old_seq:\n\t"
++         ".byte 0x48, 0x8b, 0xff\n\t"       /* mov  %rdi,%rdi */
++         ".byte 0x55\n\t"                   /* push %rbp */
++         ".byte 0x48, 0x8b, 0xec\n\t"       /* mov  %rsp,%rbp */
++         ".byte 0x5d\n\t"                   /* pop  %rbp */
++         ".byte 0x90\n\t"                   /* nop */
++         ".byte 0xe9\n\t"                   /* jmp  arm_code */
++         ".byte 0, 0, 0, 0, 0, 0\n"
++
+          ".Lsyscall_seq:\n\t"
+          ".byte 0x4c, 0x8b, 0xd1\n\t"       /* mov  %rcx,%r10 */
+          ".byte 0xb8, 0, 0, 0, 0\n\t"       /* mov  $xxx,%eax */

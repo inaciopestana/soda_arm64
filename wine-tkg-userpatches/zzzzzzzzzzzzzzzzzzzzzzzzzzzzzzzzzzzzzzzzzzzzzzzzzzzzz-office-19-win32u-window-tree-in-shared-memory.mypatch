@@ -1,0 +1,371 @@
+server, win32u: put the relations between windows in shared memory.
+
+GetWindow(), and all that walks through windows with it, asked the server each
+time.  Excel does this so often that it took 21 to 35 percent of the time of
+its interface thread while scrolling, and as much again in the server.
+
+The parent, the owner, the siblings and the first and last child of a window
+are now in the shared memory which already has its rectangles.  The server
+updates them whenever a window is linked, moved in the Z order, or destroyed.
+A client goes back to the server for a handle that it can't find.
+
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1062,6 +1062,12 @@
+ {
+     struct obj_locator   class;            /* object locator for the window class shared object */
+     unsigned int         dpi_context;      /* DPI awareness context */
++    user_handle_t        parent;           /* parent window */
++    user_handle_t        owner;            /* owner window */
++    user_handle_t        next_sibling;     /* next sibling in Z-order */
++    user_handle_t        prev_sibling;     /* prev sibling in Z-order */
++    user_handle_t        first_child;      /* first child */
++    user_handle_t        last_child;       /* last child */
+ } window_shm_t;
+ 
+ typedef volatile union
+--- a/server/window.c
++++ b/server/window.c
+@@ -157,6 +157,103 @@
+ #define WINPTR_TOPMOST   ((struct window *)3L)
+ #define WINPTR_NOTOPMOST ((struct window *)4L)
+ 
++/* get next window in Z-order list */
++static inline struct window *get_next_window( struct window *win )
++{
++    struct list *ptr = list_next( &win->parent->children, &win->entry );
++    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
++}
++
++/* get previous window in Z-order list */
++static inline struct window *get_prev_window( struct window *win )
++{
++    struct list *ptr = list_prev( &win->parent->children, &win->entry );
++    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
++}
++
++/* get first child in Z-order list */
++static inline struct window *get_first_child( struct window *win )
++{
++    struct list *ptr = list_head( &win->children );
++    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
++}
++
++/* get last child in Z-order list */
++static inline struct window *get_last_child( struct window *win )
++{
++    struct list *ptr = list_tail( &win->children );
++    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
++}
++
++/* update the window tree information in the session shared memory */
++static void update_shared_tree( struct window *win )
++{
++    user_handle_t parent = 0, owner = 0, next = 0, prev = 0, first = 0, last = 0;
++    struct window *ptr;
++
++    if (win->parent)
++    {
++        parent = win->parent->handle;
++        owner  = win->owner;
++        if (win->is_linked)
++        {
++            if ((ptr = get_next_window( win ))) next = ptr->handle;
++            if ((ptr = get_prev_window( win ))) prev = ptr->handle;
++        }
++    }
++    if ((ptr = get_first_child( win ))) first = ptr->handle;
++    if ((ptr = get_last_child( win ))) last = ptr->handle;
++
++    if (win->shared->parent == parent && win->shared->owner == owner &&
++        win->shared->next_sibling == next && win->shared->prev_sibling == prev &&
++        win->shared->first_child == first && win->shared->last_child == last) return;
++
++    SHARED_WRITE_BEGIN( win->shared, window_shm_t )
++    {
++        shared->parent       = parent;
++        shared->owner        = owner;
++        shared->next_sibling = next;
++        shared->prev_sibling = prev;
++        shared->first_child  = first;
++        shared->last_child   = last;
++    }
++    SHARED_WRITE_END;
++}
++
++/* position of a window in the tree, before it is moved */
++struct window_links
++{
++    struct window *parent;
++    struct window *prev;
++    struct window *next;
++};
++
++static struct window_links get_window_links( struct window *win )
++{
++    struct window_links links = { win->parent };
++
++    if (win->parent && win->is_linked)
++    {
++        links.prev = get_prev_window( win );
++        links.next = get_next_window( win );
++    }
++    return links;
++}
++
++/* update the shared information of a window that was moved in the tree, and of the ones around its old and new places */
++static void update_shared_links( struct window *win, const struct window_links *old )
++{
++    struct window_links links = get_window_links( win );
++
++    if (old->prev) update_shared_tree( old->prev );
++    if (old->next) update_shared_tree( old->next );
++    if (old->parent) update_shared_tree( old->parent );
++    update_shared_tree( win );
++    if (links.prev) update_shared_tree( links.prev );
++    if (links.next) update_shared_tree( links.next );
++    if (links.parent && links.parent != old->parent) update_shared_tree( links.parent );
++}
++
+ static void window_dump( struct object *obj, int verbose )
+ {
+     struct window *win = (struct window *)obj;
+@@ -172,7 +269,12 @@
+ 
+     if (win->parent)
+     {
++        struct window_links links = get_window_links( win );
++
+         list_remove( &win->entry );
++        if (links.prev) update_shared_tree( links.prev );
++        if (links.next) update_shared_tree( links.next );
++        update_shared_tree( links.parent );
+         release_object( win->parent );
+     }
+ 
+@@ -218,34 +320,6 @@
+     return 0;
+ }
+ 
+-/* get next window in Z-order list */
+-static inline struct window *get_next_window( struct window *win )
+-{
+-    struct list *ptr = list_next( &win->parent->children, &win->entry );
+-    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
+-}
+-
+-/* get previous window in Z-order list */
+-static inline struct window *get_prev_window( struct window *win )
+-{
+-    struct list *ptr = list_prev( &win->parent->children, &win->entry );
+-    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
+-}
+-
+-/* get first child in Z-order list */
+-static inline struct window *get_first_child( struct window *win )
+-{
+-    struct list *ptr = list_head( &win->children );
+-    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
+-}
+-
+-/* get last child in Z-order list */
+-static inline struct window *get_last_child( struct window *win )
+-{
+-    struct list *ptr = list_tail( &win->children );
+-    return ptr ? LIST_ENTRY( ptr, struct window, entry ) : NULL;
+-}
+-
+ /* set the PAINT_PIXEL_FORMAT_CHILD flag on all the parents */
+ /* note: we never reset the flag, it's just a heuristic */
+ static inline void update_pixel_format_flags( struct window *win )
+@@ -354,6 +428,7 @@
+ /* link a window at the right place in the siblings list */
+ static int link_window( struct window *win, struct window *previous )
+ {
++    struct window_links links = get_window_links( win );
+     struct list *old_prev;
+ 
+     if (previous == WINPTR_NOTOPMOST)
+@@ -407,6 +482,7 @@
+     }
+ 
+     win->is_linked = 1;
++    update_shared_links( win, &links );
+     return old_prev != win->entry.prev;
+ }
+ 
+@@ -439,11 +515,15 @@
+ 
+     if (parent)
+     {
++        struct window_links links = get_window_links( win );
++
+         attach_parent_thread( win, false );
+-        if (win->parent) release_object( win->parent );
++        win->is_linked = 0;  /* not at the right place for the new parent until link_window is called */
+         win->parent = (struct window *)grab_object( parent );
+         attach_parent_thread( win, true );
+         link_window( win, WINPTR_TOP );
++        update_shared_links( win, &links );
++        if (links.parent) release_object( links.parent );
+ 
+         if (!is_desktop_window( parent ))
+         {
+@@ -459,10 +539,13 @@
+     }
+     else  /* move it to parent unlinked list */
+     {
++        struct window_links links = get_window_links( win );
++
+         list_remove( &win->entry );  /* unlink it from the previous location */
+         list_add_head( &win->parent->unlinked, &win->entry );
+         win->is_linked = 0;
+         win->is_orphan = 1;
++        update_shared_links( win, &links );
+     }
+     return 1;
+ }
+@@ -727,7 +810,11 @@
+     attach_parent_thread( win, true );
+ 
+     /* put it on parent unlinked list */
+-    if (parent) list_add_head( &parent->unlinked, &win->entry );
++    if (parent)
++    {
++        list_add_head( &parent->unlinked, &win->entry );
++        update_shared_tree( win );
++    }
+     else
+     {
+         list_init( &win->entry );
+@@ -2221,6 +2308,10 @@
+     if (win->parent) set_parent_window( win, NULL );
+     free_user_handle( win->handle );
+     win->handle = 0;
++
++    /* the remaining children (from other threads) no longer have a valid parent */
++    LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry ) update_shared_tree( child );
++    LIST_FOR_EACH_ENTRY( child, &win->unlinked, struct window, entry ) update_shared_tree( child );
+     release_object( win );
+ }
+ 
+@@ -2402,6 +2493,7 @@
+ 
+     reply->prev_owner = win->owner;
+     reply->full_owner = win->owner = owner ? owner->handle : 0;
++    update_shared_tree( win );
+ }
+ 
+ 
+@@ -3075,8 +3167,11 @@
+         /* making sure to not violate the topmost rule */
+         if (!(ptr->ex_style & WS_EX_TOPMOST) || (win->ex_style & WS_EX_TOPMOST))
+         {
++            struct window_links links = get_window_links( win );
++
+             list_remove( &win->entry );
+             list_add_before( &ptr->entry, &win->entry );
++            update_shared_links( win, &links );
+         }
+         break;
+     }
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1046,6 +1046,12 @@
+ {
+     struct obj_locator   class;
+     unsigned int         dpi_context;
++    user_handle_t        parent;
++    user_handle_t        owner;
++    user_handle_t        next_sibling;
++    user_handle_t        prev_sibling;
++    user_handle_t        first_child;
++    user_handle_t        last_child;
+ } window_shm_t;
+ 
+ typedef volatile union
+@@ -7231,6 +7237,6 @@
+     struct load_app_hive_reply load_app_hive_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 934
++#define SERVER_PROTOCOL_VERSION 935
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -186,6 +186,36 @@
+     return locator;
+ }
+ 
++/* window tree information published by the server */
++struct window_tree
++{
++    user_handle_t parent;
++    user_handle_t owner;
++    user_handle_t next_sibling;
++    user_handle_t prev_sibling;
++    user_handle_t first_child;
++    user_handle_t last_child;
++};
++
++/* get the place of a window in the tree without a server call; fails if the handle is not valid */
++static BOOL get_window_tree( HWND hwnd, struct window_tree *tree )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const window_shm_t *window_shm = NULL;
++    NTSTATUS status;
++
++    while ((status = get_shared_window( hwnd, &lock, &window_shm )) == STATUS_PENDING)
++    {
++        tree->parent       = window_shm->parent;
++        tree->owner        = window_shm->owner;
++        tree->next_sibling = window_shm->next_sibling;
++        tree->prev_sibling = window_shm->prev_sibling;
++        tree->first_child  = window_shm->first_child;
++        tree->last_child   = window_shm->last_child;
++    }
++    return !status;
++}
++
+ /***********************************************************************
+  *           get_user_handle_ptr
+  */
+@@ -771,6 +801,7 @@
+ /* see GetWindow */
+ HWND get_window_relative( HWND hwnd, UINT rel )
+ {
++    struct window_tree tree, parent;
+     HWND retval = 0;
+ 
+     if (rel == GW_ENABLEDPOPUP)
+@@ -809,9 +840,28 @@
+             release_win_ptr( win );
+             return retval;
+         }
+-        /* else fall through to server call */
++        /* else fall through to the shared memory */
++    }
++
++    if (get_window_tree( hwnd, &tree ))
++    {
++        switch (rel)
++        {
++        case GW_HWNDNEXT: return wine_server_ptr_handle( tree.next_sibling );
++        case GW_HWNDPREV: return wine_server_ptr_handle( tree.prev_sibling );
++        case GW_OWNER:    return wine_server_ptr_handle( tree.owner );
++        case GW_CHILD:    return wine_server_ptr_handle( tree.first_child );
++        case GW_HWNDFIRST:
++        case GW_HWNDLAST:
++            if (!tree.parent) return 0;
++            if (!get_window_tree( wine_server_ptr_handle( tree.parent ), &parent )) break;
++            return wine_server_ptr_handle( rel == GW_HWNDFIRST ? parent.first_child : parent.last_child );
++        default:
++            return 0;
++        }
+     }
+ 
++    /* invalid handle, or destroyed in the meantime: let the server decide and set the error */
+     SERVER_START_REQ( get_window_tree )
+     {
+         req->handle = wine_server_user_handle( hwnd );

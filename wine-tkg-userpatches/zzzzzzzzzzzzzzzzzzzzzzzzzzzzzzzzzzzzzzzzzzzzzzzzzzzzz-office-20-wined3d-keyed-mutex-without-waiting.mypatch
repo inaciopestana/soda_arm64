@@ -1,0 +1,607 @@
+wined3d, server: don't wait for the GPU when a keyed mutex changes hands.
+
+AcquireSync() and ReleaseSync() waited for the command stream, and with it for
+the glFinish() of the release, with a loop of sched_yield() on the thread of
+the application: 14 percent of the interface thread of Word, and 21 percent of
+PowerPoint's.  Only the next owner needs the finished picture:
+
+- ReleaseSync() queues the end of the rendering and returns;
+- AcquireSync() takes the mutex on the calling thread.  When another device of
+  the process has released it, but is still rendering, the command stream of
+  the new owner waits for that, not the application;
+- the owner of a D3DKMT keyed mutex is the process, not the thread, as tests
+  of Windows show: it is abandoned when the handle is destroyed.
+
+Another process still gets the mutex only after the rendering is finished.
+
+Also sleep in the remaining long waits for the command stream, instead of
+keeping a core busy.  WINE_D3D_CONFIG=cs_finish_wait=N sets the number of
+yields before that; 0 never sleeps.
+
+--- a/server/d3dkmt.c
++++ b/server/d3dkmt.c
+@@ -32,6 +32,7 @@
+ 
+ #include "file.h"
+ #include "handle.h"
++#include "process.h"
+ #include "request.h"
+ #include "security.h"
+ 
+@@ -109,7 +110,7 @@
+     unsigned __int64     key_value;      /* last released key value */
+     unsigned __int64     fence_value;    /* last released fence value */
+     bool                 abandoned;      /* mutex has been abandonned */
+-    struct thread       *owner;          /* current owner thread */
++    struct process      *owner;          /* current owner process */
+     struct list          waits;          /* list of pending keyed_waits */
+     struct list          entry;          /* entry in owner d3dkmt_mutexes */
+ };
+@@ -511,8 +512,8 @@
+ static void mutex_grab( struct d3dkmt_mutex *mutex )
+ {
+     grab_object( mutex );
+-    list_add_tail( &current->d3dkmt_mutexes, &mutex->entry );
+-    mutex->owner = current;
++    list_add_tail( &current->process->d3dkmt_mutexes, &mutex->entry );
++    mutex->owner = current->process;
+ }
+ 
+ static void mutex_release( struct d3dkmt_mutex *mutex, bool abandon )
+@@ -534,11 +535,12 @@
+     release_object( mutex );
+ }
+ 
+-void abandon_d3dkmt_mutexes( struct thread *thread )
++/* The mutexes are owned by the process: any of its threads may release them, and they outlive the one which acquired them. */
++void abandon_d3dkmt_mutexes( struct process *process )
+ {
+     struct d3dkmt_mutex *mutex, *next;
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( mutex, next, &thread->d3dkmt_mutexes, struct d3dkmt_mutex, entry )
++    LIST_FOR_EACH_ENTRY_SAFE( mutex, next, &process->d3dkmt_mutexes, struct d3dkmt_mutex, entry )
+         mutex_release( mutex, true );
+ }
+ 
+@@ -783,7 +785,7 @@
+     if (!(mutex = d3dkmt_object_open( req->mutex, D3DKMT_MUTEX ))) return;
+ 
+     if (mutex->abandoned) set_error( STATUS_ABANDONED );
+-    else if (mutex->owner != current) set_error( STATUS_INVALID_PARAMETER );
++    else if (mutex->owner != current->process) set_error( STATUS_INVALID_PARAMETER );
+     else
+     {
+         mutex->key_value = req->key_value;
+--- a/server/object.h
++++ b/server/object.h
+@@ -244,7 +244,7 @@
+ /* mutex functions */
+ 
+ extern void abandon_mutexes( struct thread *thread );
+-extern void abandon_d3dkmt_mutexes( struct thread *thread );
++extern void abandon_d3dkmt_mutexes( struct process *process );
+ 
+ /* in-process synchronization functions */
+ 
+--- a/server/process.c
++++ b/server/process.c
+@@ -712,6 +712,7 @@
+     list_init( &process->asyncs );
+     list_init( &process->classes );
+     list_init( &process->views );
++    list_init( &process->d3dkmt_mutexes );
+ 
+     process->end_time = 0;
+ 
+@@ -1017,6 +1018,7 @@
+     process->idle_event = NULL;
+     assert( !process->console );
+ 
++    abandon_d3dkmt_mutexes( process );
+     destroy_process_classes( process );
+     free_mapped_views( process );
+     free_process_user_handles( process );
+--- a/server/process.h
++++ b/server/process.h
+@@ -78,6 +78,7 @@
+     obj_handle_t         desktop;         /* handle to desktop to use for new threads */
+     struct token        *token;           /* security token associated with this process */
+     struct list          views;           /* list of memory views */
++    struct list          d3dkmt_mutexes;  /* list of currently owned d3dkmt mutexes */
+     client_ptr_t         peb;             /* PEB address in client address space */
+     struct dir_cache    *dir_cache;       /* map of client-side directory cache */
+     unsigned int         trace_data;      /* opaque data used by the process tracing mechanism */
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -436,7 +436,6 @@
+     thread->completion_wait = NULL;
+ 
+     list_init( &thread->mutex_list );
+-    list_init( &thread->d3dkmt_mutexes );
+     list_init( &thread->system_apc );
+     list_init( &thread->user_apc );
+     list_init( &thread->kernel_object );
+@@ -1657,7 +1656,6 @@
+     }
+     kill_console_processes( thread, 0 );
+     abandon_mutexes( thread );
+-    abandon_d3dkmt_mutexes( thread );
+     signal_sync( thread->sync );
+     if (violent_death) send_thread_signal( thread, SIGQUIT );
+     cleanup_thread( thread );
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -58,7 +58,6 @@
+     struct process        *process;
+     thread_id_t            id;            /* thread id */
+     struct list            mutex_list;    /* list of currently owned mutexes */
+-    struct list            d3dkmt_mutexes;/* list of currently owned d3dkmt mutexes */
+     unsigned int           system_regs;   /* which system regs have been set */
+     struct msg_queue      *queue;         /* message queue */
+     struct thread_wait    *wait;          /* current wait condition if sleeping */
+--- a/dlls/wined3d/cs.c
++++ b/dlls/wined3d/cs.c
+@@ -3415,7 +3415,24 @@
+ 
+     TRACE_(d3d_perf)("Waiting for queue %u to be empty.\n", queue_id);
+     while (cs->queue[queue_id].head != *(volatile ULONG *)&cs->queue[queue_id].tail)
+-        wined3d_pause(&spin_count);
++    {
++        if (!wined3d_settings.cs_finish_wait || spin_count < WINED3D_PAUSE_SPIN_COUNT + wined3d_settings.cs_finish_wait)
++        {
++            wined3d_pause(&spin_count);
++        }
++        else
++        {
++            /* It takes long, most likely because the GPU has to finish: sleep instead of keeping a core busy. */
++            const LARGE_INTEGER timeout = {.QuadPart = -100000};
++            ULONG tail;
++
++            InterlockedIncrement(&cs->waiting_for_finish);
++            tail = *(volatile ULONG *)&cs->queue[queue_id].tail;
++            if (cs->queue[queue_id].head != tail)
++                RtlWaitOnAddress(&cs->queue[queue_id].tail, &tail, sizeof(tail), &timeout);
++            InterlockedDecrement(&cs->waiting_for_finish);
++        }
++    }
+     TRACE_(d3d_perf)("Queue is now empty.\n");
+ }
+ 
+@@ -3515,6 +3532,8 @@
+     }
+ 
+     InterlockedExchange((LONG *)&queue->tail, tail);
++    if (*(volatile LONG *)&cs->waiting_for_finish && queue->tail == *(volatile ULONG *)&queue->head)
++        RtlWakeAddressAll(&queue->tail);
+     return true;
+ }
+ 
+--- a/dlls/wined3d/texture.c
++++ b/dlls/wined3d/texture.c
+@@ -1799,23 +1799,36 @@
+     return WINED3D_OK;
+ }
+ 
+-enum wined3d_keyed_mutex_operation
++/* A keyed mutex which was released with ReleaseSync(). The command stream has yet to finish the rendering. */
++struct wined3d_keyed_mutex_release
+ {
+-    WINED3D_KEYED_MUTEX_ACQUIRE,
+-    WINED3D_KEYED_MUTEX_RELEASE,
+-    WINED3D_KEYED_MUTEX_DESTROY,
++    struct list entry;              /* entry in wined3d_keyed_mutex_releases, until the mutex is really released */
++    unsigned int refcount;
++    bool pending, finished;
++    struct wined3d_texture *texture;
++    D3DKMT_HANDLE mutex, shared_mutex;
++    UINT64 key;
+ };
+ 
+-struct wined3d_keyed_mutex_query
++struct wined3d_keyed_mutex_acquire
+ {
+     struct wined3d_texture *texture;
+-    D3DKMT_HANDLE mutex, shared_mutex;
+-    UINT64 key;
+-    DWORD timeout;
+-    enum wined3d_keyed_mutex_operation operation;
++    struct wined3d_keyed_mutex_release *release;
++    bool async;
+     HRESULT hr;
+ };
+ 
++struct wined3d_keyed_mutex_destroy
++{
++    D3DKMT_HANDLE mutex;
++};
++
++/* Protects the list of mutexes owned by each command stream, and the releases of the whole process.
++ * The wined3d mutex, when needed, is acquired first. */
++static SRWLOCK wined3d_keyed_mutex_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE wined3d_keyed_mutex_finished = CONDITION_VARIABLE_INIT;
++static struct list wined3d_keyed_mutex_releases = LIST_INIT(wined3d_keyed_mutex_releases);
++
+ static struct wined3d_texture *wined3d_cs_find_keyed_mutex_owner(struct wined3d_cs *cs,
+         D3DKMT_HANDLE shared_mutex)
+ {
+@@ -1828,124 +1841,254 @@
+     return NULL;
+ }
+ 
+-static void wined3d_texture_keyed_mutex_cs(void *object)
++static struct wined3d_keyed_mutex_release *wined3d_find_keyed_mutex_release(D3DKMT_HANDLE shared_mutex, UINT64 key)
+ {
+-    struct wined3d_keyed_mutex_query *query = object;
+-    struct wined3d_texture *texture = query->texture;
+-    struct wined3d_cs *cs = texture->resource.device->cs;
+-    D3DKMT_ACQUIREKEYEDMUTEX acquire = {0};
+-    D3DKMT_RELEASEKEYEDMUTEX release = {0};
+-    struct wined3d_context *context;
+-    LARGE_INTEGER timeout;
+-    NTSTATUS status;
+-    HANDLE handle;
+-    unsigned int i;
++    struct wined3d_keyed_mutex_release *release;
+ 
+-    if (query->operation == WINED3D_KEYED_MUTEX_DESTROY)
++    LIST_FOR_EACH_ENTRY(release, &wined3d_keyed_mutex_releases, struct wined3d_keyed_mutex_release, entry)
+     {
+-        D3DKMT_DESTROYKEYEDMUTEX destroy = {0};
+-
+-        if (texture->keyed_mutex_owned) list_remove(&texture->keyed_mutex_entry);
+-        destroy.hKeyedMutex = query->mutex;
+-        D3DKMTDestroyKeyedMutex(&destroy);
+-        texture->keyed_mutex_owned = false;
+-        query->hr = S_OK;
+-        return;
++        if (release->shared_mutex == shared_mutex && release->key == key) return release;
+     }
+-    if (!texture->resource.device->cs->thread || !texture->shared
+-            || !texture->texture_ops->texture_get_shared_handle)
++    return NULL;
++}
++
++static NTSTATUS wined3d_keyed_mutex_release_now(struct wined3d_keyed_mutex_release *release)
++{
++    D3DKMT_RELEASEKEYEDMUTEX desc = {0};
++    NTSTATUS status;
++
++    list_remove(&release->entry);
++    release->pending = false;
++    desc.hKeyedMutex = release->mutex;
++    desc.Key = release->key;
++    if ((status = D3DKMTReleaseKeyedMutex(&desc)))
++        ERR("Failed to release keyed mutex %#x, status %#lx.\n", release->mutex, status);
++    return status;
++}
++
++static void wined3d_keyed_mutex_release_wait(struct wined3d_keyed_mutex_release *release)
++{
++    AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    while (!release->finished)
++        SleepConditionVariableSRW(&wined3d_keyed_mutex_finished, &wined3d_keyed_mutex_lock, INFINITE, 0);
++    if (!--release->refcount) free(release);
++    ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++}
++
++static HRESULT wined3d_keyed_mutex_acquire(D3DKMT_HANDLE mutex, UINT64 key, DWORD timeout)
++{
++    D3DKMT_ACQUIREKEYEDMUTEX desc = {0};
++    LARGE_INTEGER time;
++
++    desc.hKeyedMutex = mutex;
++    desc.Key = key;
++    time.QuadPart = -(LONGLONG)timeout * 10000;
++    desc.pTimeout = timeout == INFINITE ? NULL : &time;
++    switch (D3DKMTAcquireKeyedMutex(&desc))
+     {
+-        query->hr = E_NOTIMPL;
+-        return;
++        case STATUS_SUCCESS: return S_OK;
++        case STATUS_TIMEOUT: return WAIT_TIMEOUT;
++        case STATUS_ABANDONED: return WAIT_ABANDONED;
++        default: return E_FAIL;
+     }
+-    release.hKeyedMutex = acquire.hKeyedMutex = query->mutex;
+-    release.Key = acquire.Key = query->key;
+-    if (query->operation == WINED3D_KEYED_MUTEX_ACQUIRE)
++}
++
++static void wined3d_texture_acquire_keyed_mutex_cs(void *object)
++{
++    struct wined3d_keyed_mutex_acquire *acquire = object;
++    struct wined3d_texture *texture = acquire->texture;
++    struct wined3d_context *context;
++    unsigned int i;
++
++    /* The rendering of the previous owner has to be finished. */
++    if (acquire->release) wined3d_keyed_mutex_release_wait(acquire->release);
++
++    context = context_acquire(texture->resource.device, NULL, 0);
++    if (wined3d_texture_load_location(texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB)
++            && texture->texture_ops->texture_prepare_location(texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB)
++            && (!texture->texture_ops->texture_acquire_shared
++            || texture->texture_ops->texture_acquire_shared(texture, context)))
+     {
+-        if (wined3d_cs_find_keyed_mutex_owner(cs, query->shared_mutex))
+-        {
+-            query->hr = E_FAIL;
+-            return;
+-        }
+-        timeout.QuadPart = -(LONGLONG)query->timeout * 10000;
+-        acquire.pTimeout = query->timeout == INFINITE ? NULL : &timeout;
+-        status = D3DKMTAcquireKeyedMutex(&acquire);
+-        if (status)
+-        {
+-            query->hr = status == STATUS_TIMEOUT ? WAIT_TIMEOUT
+-                    : status == STATUS_ABANDONED ? WAIT_ABANDONED : E_FAIL;
+-            return;
+-        }
+-        context = context_acquire(texture->resource.device, NULL, 0);
+-        if (!wined3d_texture_load_location(texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB)
+-                || !texture->texture_ops->texture_prepare_location(texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB)
+-                || (texture->texture_ops->texture_acquire_shared
+-                && !texture->texture_ops->texture_acquire_shared(texture, context)))
+-        {
+-            context_release(context);
+-            D3DKMTReleaseKeyedMutex(&release);
+-            query->hr = E_FAIL;
+-            return;
+-        }
+         for (i = 0; i < texture->level_count * texture->layer_count; ++i)
+         {
+             wined3d_texture_validate_location(texture, i, WINED3D_LOCATION_TEXTURE_RGB);
+             wined3d_texture_invalidate_location(texture, i, ~WINED3D_LOCATION_TEXTURE_RGB);
+         }
+-        context_release(context);
+-        texture->keyed_mutex = query->mutex;
+-        texture->shared_keyed_mutex = query->shared_mutex;
+-        texture->keyed_mutex_owned = true;
+-        list_add_tail(&cs->keyed_mutexes, &texture->keyed_mutex_entry);
+-        query->hr = S_OK;
++        acquire->hr = S_OK;
+     }
+     else
+     {
+-        if (!(texture = wined3d_cs_find_keyed_mutex_owner(cs, query->shared_mutex)))
+-        {
+-            query->hr = E_FAIL;
+-            return;
+-        }
+-        if (FAILED(query->hr = texture->texture_ops->texture_get_shared_handle(texture, &handle))) return;
+-        release.hKeyedMutex = texture->keyed_mutex;
+-        status = D3DKMTReleaseKeyedMutex(&release);
+-        query->hr = status ? E_FAIL : S_OK;
+-        if (!status)
+-        {
+-            list_remove(&texture->keyed_mutex_entry);
+-            texture->keyed_mutex_owned = false;
+-        }
++        ERR("Failed to prepare shared texture %p.\n", texture);
++        acquire->hr = E_FAIL;
+     }
++    context_release(context);
++    if (acquire->async) free(acquire);
++}
++
++static void wined3d_texture_release_keyed_mutex_cs(void *object)
++{
++    struct wined3d_keyed_mutex_release *release = object;
++    struct wined3d_texture *texture = release->texture;
++    HANDLE handle;
++    HRESULT hr;
++
++    /* This finishes the rendering to the texture. */
++    if (FAILED(hr = texture->texture_ops->texture_get_shared_handle(texture, &handle)))
++        ERR("Failed to finish texture %p, hr %#lx.\n", texture, hr);
++
++    AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    if (release->pending) wined3d_keyed_mutex_release_now(release);
++    release->finished = true;
++    if (!--release->refcount) free(release);
++    ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    WakeAllConditionVariable(&wined3d_keyed_mutex_finished);
++}
++
++static void wined3d_texture_destroy_keyed_mutex_cs(void *object)
++{
++    struct wined3d_keyed_mutex_destroy *destroy = object;
++    D3DKMT_DESTROYKEYEDMUTEX desc = {0};
++
++    desc.hKeyedMutex = destroy->mutex;
++    D3DKMTDestroyKeyedMutex(&desc);
++}
++
++static bool wined3d_texture_supports_keyed_mutex(const struct wined3d_texture *texture)
++{
++    return texture->resource.device->cs->thread && texture->shared
++            && texture->texture_ops->texture_get_shared_handle;
+ }
+ 
+ HRESULT CDECL wined3d_texture_acquire_keyed_mutex(struct wined3d_texture *texture,
+         unsigned int mutex, unsigned int shared_mutex, UINT64 key, DWORD timeout)
+ {
+-    struct wined3d_keyed_mutex_query query = {texture, mutex, shared_mutex, key, timeout, WINED3D_KEYED_MUTEX_ACQUIRE, E_FAIL};
+     struct wined3d_cs *cs = texture->resource.device->cs;
++    struct wined3d_keyed_mutex_release *release;
++    struct wined3d_keyed_mutex_acquire *acquire;
++    HRESULT hr;
+ 
+-    wined3d_cs_init_object(cs, wined3d_texture_keyed_mutex_cs, &query);
++    if (!wined3d_texture_supports_keyed_mutex(texture)) return E_NOTIMPL;
++    if (!(acquire = calloc(1, sizeof(*acquire)))) return E_OUTOFMEMORY;
++    acquire->texture = texture;
++
++    wined3d_mutex_lock();
++    AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    if (wined3d_cs_find_keyed_mutex_owner(cs, shared_mutex))
++    {
++        ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++        wined3d_mutex_unlock();
++        free(acquire);
++        return E_FAIL;
++    }
++    /* The application released the mutex already, but another device is still rendering. Our command stream can wait
++     * for that, the application doesn't have to. */
++    if ((release = wined3d_find_keyed_mutex_release(shared_mutex, key)))
++    {
++        ++release->refcount;
++        if (cs->serialize_commands || wined3d_keyed_mutex_release_now(release)
++                || wined3d_keyed_mutex_acquire(mutex, key, 0) != S_OK)
++        {
++            ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++            wined3d_mutex_unlock();
++            wined3d_keyed_mutex_release_wait(release);
++            release = NULL;
++        }
++    }
++    else
++    {
++        ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++        wined3d_mutex_unlock();
++    }
++
++    if (!release)
++    {
++        if ((hr = wined3d_keyed_mutex_acquire(mutex, key, timeout)) != S_OK)
++        {
++            free(acquire);
++            return hr;
++        }
++        wined3d_mutex_lock();
++        AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    }
++
++    texture->keyed_mutex = mutex;
++    texture->shared_keyed_mutex = shared_mutex;
++    texture->keyed_mutex_owned = true;
++    list_add_tail(&cs->keyed_mutexes, &texture->keyed_mutex_entry);
++    ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++
++    acquire->release = release;
++    if (texture->keyed_mutex_prepared)
++    {
++        acquire->async = true;
++        wined3d_cs_init_object(cs, wined3d_texture_acquire_keyed_mutex_cs, acquire);
++        wined3d_mutex_unlock();
++        return S_OK;
++    }
++
++    /* The first time, find out whether the texture can be shared. */
++    wined3d_cs_init_object(cs, wined3d_texture_acquire_keyed_mutex_cs, acquire);
++    wined3d_mutex_unlock();
+     wined3d_cs_finish(cs, WINED3D_CS_QUEUE_DEFAULT);
+-    return query.hr;
++    if ((hr = acquire->hr) == S_OK) texture->keyed_mutex_prepared = true;
++    else wined3d_texture_release_keyed_mutex(texture, mutex, shared_mutex, key);
++    free(acquire);
++    return hr;
+ }
+ 
+ HRESULT CDECL wined3d_texture_release_keyed_mutex(struct wined3d_texture *texture,
+         unsigned int mutex, unsigned int shared_mutex, UINT64 key)
+ {
+-    struct wined3d_keyed_mutex_query query = {texture, mutex, shared_mutex, key, 0, WINED3D_KEYED_MUTEX_RELEASE, E_FAIL};
+     struct wined3d_cs *cs = texture->resource.device->cs;
++    struct wined3d_keyed_mutex_release *release;
+ 
+-    wined3d_cs_init_object(cs, wined3d_texture_keyed_mutex_cs, &query);
+-    wined3d_cs_finish(cs, WINED3D_CS_QUEUE_DEFAULT);
+-    return query.hr;
++    if (!wined3d_texture_supports_keyed_mutex(texture)) return E_NOTIMPL;
++    if (!(release = malloc(sizeof(*release)))) return E_OUTOFMEMORY;
++
++    wined3d_mutex_lock();
++    AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    if (!(texture = wined3d_cs_find_keyed_mutex_owner(cs, shared_mutex)))
++    {
++        ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++        wined3d_mutex_unlock();
++        free(release);
++        return E_FAIL;
++    }
++    list_remove(&texture->keyed_mutex_entry);
++    texture->keyed_mutex_owned = false;
++    release->refcount = 1;
++    release->pending = true;
++    release->finished = false;
++    release->texture = texture;
++    release->mutex = texture->keyed_mutex;
++    release->shared_mutex = shared_mutex;
++    release->key = key;
++    list_add_tail(&wined3d_keyed_mutex_releases, &release->entry);
++    ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++
++    /* The rendering has to be finished before another process can acquire the mutex. The command stream takes care of
++     * that, and does so before it could destroy the texture.
++     *
++     * An acquire operation may wait for a release operation of another command stream. This can't deadlock because
++     * the former is always queued after the latter: keep this in the same critical section as the list. */
++    wined3d_cs_init_object(cs, wined3d_texture_release_keyed_mutex_cs, release);
++    wined3d_mutex_unlock();
++    return S_OK;
+ }
+ 
+ void CDECL wined3d_texture_destroy_keyed_mutex(struct wined3d_texture *texture, unsigned int mutex)
+ {
+-    struct wined3d_keyed_mutex_query query = {texture, mutex, 0, 0, 0, WINED3D_KEYED_MUTEX_DESTROY, E_FAIL};
++    struct wined3d_keyed_mutex_destroy destroy = {mutex};
+     struct wined3d_cs *cs = texture->resource.device->cs;
+ 
+-    wined3d_cs_init_object(cs, wined3d_texture_keyed_mutex_cs, &query);
++    wined3d_mutex_lock();
++    AcquireSRWLockExclusive(&wined3d_keyed_mutex_lock);
++    if (texture->keyed_mutex_owned) list_remove(&texture->keyed_mutex_entry);
++    texture->keyed_mutex_owned = false;
++    ReleaseSRWLockExclusive(&wined3d_keyed_mutex_lock);
++
++    wined3d_cs_init_object(cs, wined3d_texture_destroy_keyed_mutex_cs, &destroy);
++    wined3d_mutex_unlock();
+     wined3d_cs_finish(cs, WINED3D_CS_QUEUE_DEFAULT);
+ }
+ 
+--- a/dlls/wined3d/wined3d_main.c
++++ b/dlls/wined3d/wined3d_main.c
+@@ -131,6 +131,7 @@
+     .max_sm_cs = UINT_MAX,
+     .renderer = WINED3D_RENDERER_AUTO,
+     .shader_backend = WINED3D_SHADER_BACKEND_AUTO,
++    .cs_finish_wait = 64,
+ };
+ 
+ enum wined3d_renderer CDECL wined3d_get_renderer(void)
+@@ -465,6 +466,7 @@
+             TRACE("Forcing all constant buffers to be write-mappable.\n");
+             wined3d_settings.cb_access_map_w = TRUE;
+         }
++        get_config_key_dword(hkey, appkey, env, "cs_finish_wait", &wined3d_settings.cs_finish_wait);
+         if (!get_config_key_dword(hkey, appkey, env, "ffp_hlsl", &tmpvalue))
+         {
+             ERR_(winediag)("Using the HLSL-based FFP backend.\n");
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -491,6 +491,7 @@
+     bool check_float_constants;
+     bool cb_access_map_w;
+     bool ffp_hlsl;
++    unsigned int cs_finish_wait;
+ };
+ 
+ extern struct wined3d_settings wined3d_settings;
+@@ -3406,7 +3407,7 @@
+     struct wined3d_resource resource;
+     const struct wined3d_texture_ops *texture_ops;
+     bool shared;
+-    bool keyed_mutex_owned;
++    bool keyed_mutex_owned, keyed_mutex_prepared;
+     D3DKMT_HANDLE keyed_mutex, shared_keyed_mutex;
+     struct list keyed_mutex_entry;
+     struct wined3d_swapchain *swapchain;
+@@ -3717,6 +3718,7 @@
+ 
+     HANDLE event, present_event;
+     LONG waiting_for_event;
++    LONG waiting_for_finish;
+     LONG waiting_for_present;
+     LONG pending_presents;
+ };

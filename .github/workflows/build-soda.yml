@@ -4197,6 +4197,13 @@ jobs:
           git -C /tmp/proton/FEX checkout --detach "$FEX_COMMIT"
           git -C /tmp/proton/FEX submodule update --init --recursive
           test "$(git -C /tmp/proton/FEX rev-parse HEAD)" = "$FEX_COMMIT"
+          for patch in "$GITHUB_WORKSPACE"/fex-userpatches/*.mypatch; do
+            git -C /tmp/proton/FEX apply --check "$patch"
+            git -C /tmp/proton/FEX apply "$patch"
+          done
+          # The profiler keeps counters for each translated block, which nobody reads.
+          sed -i 's/-DENABLE_FEXCORE_PROFILER=True/-DENABLE_FEXCORE_PROFILER=False/' /tmp/proton/Makefile.in
+          grep -q -e '-DENABLE_FEXCORE_PROFILER=False' /tmp/proton/Makefile.in
           test "$(git -C /tmp/proton/OpenXR-SDK rev-parse HEAD)" = "$OPENXR_SDK_COMMIT"
           git -C /tmp/proton/wine fetch --no-tags origin "$VALVE_WINE_TAG"
           git -C /tmp/proton/wine checkout --detach "$VALVE_WINE_COMMIT"
@@ -4281,6 +4288,14 @@ jobs:
             install -Dm755 "$src" "$out/lib/wine/aarch64-unix/$so"
             if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-unix/$so" || true; fi
           done
+          src="$files/lib/wine/aarch64-windows/libarm64ecfex.dll"
+          test -f "$src"
+          install -Dm755 "$src" "$out/lib/wine/aarch64-windows/libarm64ecfex.dll"
+          if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/lib/wine/aarch64-windows/libarm64ecfex.dll" || true; fi
+          src="$files/bin-arm64/wineserver"
+          test -f "$src"
+          install -Dm755 "$src" "$out/bin/wineserver"
+          if test -n "$strip_tool"; then "$strip_tool" --strip-debug "$out/bin/wineserver" || true; fi
           cat > "$out/install.sh" <<'EOS'
           #!/usr/bin/env bash
           # usage: bash install.sh [runner dir]
@@ -4314,6 +4329,12 @@ jobs:
             test -f "$dst.orig" || cp -a "$dst" "$dst.orig"
             cp -f "$here/lib/wine/aarch64-unix/$so" "$dst"
             echo "ok aarch64-unix $so"
+          done
+          for f in lib/wine/aarch64-windows/libarm64ecfex.dll bin/wineserver; do
+            test -f "$runner/$f" || { echo "missing $runner/$f" >&2; exit 1; }
+            test -f "$runner/$f.orig" || cp -a "$runner/$f" "$runner/$f.orig"
+            cp -f --remove-destination "$here/$f" "$runner/$f"
+            echo "ok $f"
           done
           EOS
           sed -i 's/^          //' "$out/install.sh"
