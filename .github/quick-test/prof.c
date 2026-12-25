@@ -42,7 +42,7 @@ static int stats(char **names, int nn)
     if (d) closedir(d); if (!any) printf("translation: no counters in /dev/shm\n"); return 0;
 }
 /* ---- samples */
-struct sample { int pid, tid; uint64_t ip, user, caller, caller2, r[4]; uint8_t kernel; };
+struct sample { int pid, tid; uint64_t ip, user, caller, up[4], r[4]; uint8_t kernel; };
 /* registers: x9 and x17 (target of a call), x22 (address that FEX looks for in ContextImpl::CompileBlock), x30 */
 #ifdef __aarch64__
 static const int regs[4] = {9, 17, 22, 30};
@@ -70,7 +70,7 @@ static void drain(struct ring *r)
         if (!wanted(pid)) { int k; for (k = 0; k < nO; k++) if (others[k].pid == pid) break; if (k < 4096) { if (k == nO) others[nO++].pid = pid; others[k].n++; } continue; }
         if (nS == mS) S = realloc(S, (mS = mS ? mS * 2 : 65536) * sizeof *S);
         struct sample *s = &S[nS++]; memset(s, 0, sizeof *s); s->pid = pid; s->tid = tid; s->ip = ip; s->kernel = (h.misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL;
-        int user = !s->kernel, got = 0; for (i = 0; i < n && got < 3; i++) { if (c[i] == PERF_CONTEXT_USER) { user = 1; continue; } if (c[i] >= PERF_CONTEXT_MAX) { user = 0; continue; } if (user) { if (!got) s->user = c[i]; else if (got == 1) s->caller = c[i]; else s->caller2 = c[i]; got++; } }
+        int user = !s->kernel, got = 0; for (i = 0; i < n && got < 6; i++) { if (c[i] == PERF_CONTEXT_USER) { user = 1; continue; } if (c[i] >= PERF_CONTEXT_MAX) { user = 0; continue; } if (user) { if (!got) s->user = c[i]; else if (got == 1) s->caller = c[i]; else s->up[got - 2] = c[i]; got++; } }
         uint64_t *rg = c + n; if ((char *)(rg + 1) <= buf + h.size && *rg++) for (i = 0; i < 4 && (char *)(rg + 1) <= buf + h.size; i++) s->r[i] = *rg++;
         if (!s->kernel && !s->user) s->user = ip; }
     __atomic_store_n(&r->m->data_tail, tail, __ATOMIC_RELEASE);
@@ -125,7 +125,7 @@ int main(int c, char **v)
     char **t = malloc((nS + 1) * sizeof *t), **m = malloc((nS + 1) * sizeof *m), **g = malloc((nS + 1) * sizeof *g);
     for (int k = 0; k < nP; k++) { if (!P[k].want) continue; struct map *mp; int nm = maps(P[k].pid, &mp); size_t q = 0; if (!nm) fprintf(o, "NOTE the program %s ended before its map was read\n", P[k].name);
         for (size_t i = 0; i < nS; i++) if (S[i].pid == P[k].pid) { char x[200], y[200], z[1100]; int th = S[i].tid == S[i].pid ? 0 : S[i].tid; char cm[40] = "main"; if (th) { static int lt; static char ln[40]; if (lt != th) { char p[64]; FILE *f; snprintf(p, sizeof p, "/proc/%d/task/%d/comm", S[i].pid, th); strcpy(ln, "ended"); if ((f = fopen(p, "r"))) { if (fgets(ln, 30, f)) ln[strcspn(ln, "\n")] = 0; fclose(f); } for (char *w = ln; *w; w++) if (*w == ' ') *w = '_'; lt = th; } snprintf(cm, sizeof cm, "%s:%d", ln, th); }
-                place(mp, nm, S[i].kernel ? S[i].user : S[i].ip, x); place(mp, nm, S[i].caller, y); char y2[200] = "", ex[700] = ""; if (S[i].kernel) place(mp, nm, S[i].caller2, y2); if (strstr(x, "libarm64ecfex")) { char q1[200], q2[200], q3[200]; place(mp, nm, S[i].r[0], q1); place(mp, nm, S[i].r[2], q2); place(mp, nm, S[i].r[3], q3); snprintf(ex, sizeof ex, " || x9 %s ; x22 %s ; lr %s", q1, q2, q3); } snprintf(z, sizeof z, "%s %s", P[k].name, cm); t[q] = strdup(z);
+                place(mp, nm, S[i].kernel ? S[i].user : S[i].ip, x); place(mp, nm, S[i].caller, y); char y2[200] = "", ex[700] = ""; if (S[i].kernel) for (int w = 0; w < 4 && S[i].up[w]; w++) { char yy[200]; place(mp, nm, S[i].up[w], yy); size_t l = strlen(y2); snprintf(y2 + l, sizeof y2 - l, "%s%.60s", w ? " | " : "", yy); } if (strstr(x, "libarm64ecfex")) { char q1[200], q2[200], q3[200]; place(mp, nm, S[i].r[0], q1); place(mp, nm, S[i].r[2], q2); place(mp, nm, S[i].r[3], q3); snprintf(ex, sizeof ex, " || x9 %s ; x22 %s ; lr %s", q1, q2, q3); } snprintf(z, sizeof z, "%s %s", P[k].name, cm); t[q] = strdup(z);
                 char mod[200]; snprintf(mod, sizeof mod, "%s", x); mod[strcspn(mod, " ")] = 0; snprintf(z, sizeof z, "%s %s %s", th ? "other" : "main", S[i].kernel ? "K" : "U", mod); m[q] = strdup(z);
                 snprintf(z, sizeof z, "%s %s %s | %s%s%s%s", th ? "other" : "main", S[i].kernel ? kname(S[i].ip) : "U", x, y, y2[0] ? " | " : "", y2, ex); g[q++] = strdup(z); }
         if (q < 20) continue; fprintf(o, "PROGRAM %s samples %zu\n", P[k].name, q); table(o, "T", t, q, 14); table(o, "M", m, q, 60); table(o, "G", g, q, 1500); }
