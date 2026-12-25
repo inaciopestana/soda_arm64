@@ -6,7 +6,32 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
-Fixes on top of Soda 39 for Office (patches `*-office-01` to `*-office-14`, plus the earlier ones in the same folder):
+## Faster Office
+
+Measured on the tablet, Office 2108, before (`soda-office365-r3`) and after:
+
+| | Word | Excel | PowerPoint |
+|---|---|---|---|
+| a page appears after the key | 72 → 51 ms | 78 → 52 ms | 308 → 230 ms |
+| opening, until the window is calm | 18.0 → 14.4 s | 11.5 → 9.6 s | 16.0 → 14.9 s |
+| processor time to open | 18.7 → 13.6 s | 10.4 → 7.4 s | 12.8 → 9.8 s |
+| a typed letter appears | 42 → 34 ms | | |
+
+What was slow (patches `*-office-15` to `*-office-21` and `fex-userpatches/`), with nothing changed in the looks or in the animations:
+
+| Component | Cause |
+|---|---|
+| `dwrite` | each glyph measured or drawn ran the font's own programs again: up to 39% of the interface thread |
+| `wined3d` | the interface thread waited for the GPU each time a shared picture changed hands: 32% of it in Word, about half in PowerPoint, while scrolling |
+| `win32u`, `wineserver` | `GetWindow()` asked the server each time: 38% of Excel's interface thread while scrolling |
+| `ntdll` | native calls between the DLLs of Office went through the x64 emulator: 138 ns instead of 2 |
+| FEX | from native to x64 code, the block cache was not used: 135 ns instead of 15 |
+
+To go back, use the release [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3), which stays available.
+
+## Fixes
+
+On top of Soda 39 for Office (patches `*-office-01` to `*-office-14`, plus the earlier ones in the same folder):
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|

@@ -12,7 +12,7 @@ ui="$(find "$out/tmp" -name windows.ui.dll -print -quit)"
 sha256sum "$ui" | grep -E '^d2420daf1e60beac5171'
 cp "$ui" "$pkg/windows.ui.2108.dll"
 cp "$archive" "$pkg/"
-tar -C "$repo" -cJf "$pkg/patches.tar.xz" wine-tkg-userpatches
+tar -C "$repo" -cJf "$pkg/patches.tar.xz" wine-tkg-userpatches fex-userpatches
 sed "s/@NOME@/$name/g" "$here/install.sh" > "$pkg/install.sh"; chmod 755 "$pkg/install.sh"
 sha="$(tar -xJOf "$archive" "$name/share/soda/build.json" | jq -r .source_identities.recipe.revision)"
 sed "s/@NOME@/$name/g; s/@SHA@/$sha/g; s/@WINE@/${VALVE_WINE_COMMIT:-0509a0b}/g" "$here/README.txt" > "$pkg/README.txt"

@@ -6,7 +6,7 @@ Contents
   @NOME@.tar.xz   the complete runner
   windows.ui.2108.dll     windows.ui from the earlier build d41f80e, the one validated with Office 2108
                           (installed as share/office365/windows.ui.2108.dll; the runner's own windows.ui is the new one)
-  patches.tar.xz          every source patch applied to Valve's Wine (@WINE@)
+  patches.tar.xz          every source patch applied to Valve's Wine (@WINE@) and to FEX-Emu
   SHA256SUMS
 
 Built by GitHub Actions from https://github.com/inaciopestana/soda_arm64, commit @SHA@.
