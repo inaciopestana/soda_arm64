@@ -1,0 +1,50 @@
+win32u: answer SPI_GETANIMATION from the registry, like Windows.
+
+Wine always said that the animation of windows is off.  Excel asks this when it
+starts, and then turns off all the animations of its own interface: the ribbon
+and the File page changed at once, while those of Word and PowerPoint moved.
+
+The answer now comes from "MinAnimate" in HKCU\Control Panel\Desktop\WindowMetrics,
+which is on when the value is missing, as in Windows.  SPI_SETANIMATION writes it.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -5927,6 +5927,7 @@
+ static BOOL_ENTRY( DRAGFULLWINDOWS, FALSE, DESKTOP_KEY, "DragFullWindows" );
+ static BOOL_ENTRY( KEYBOARDPREF, TRUE, KEYBOARDPREF_KEY, "On" );
+ static BOOL_ENTRY( LOWPOWERACTIVE, FALSE, DESKTOP_KEY, "LowPowerActive" );
++static BOOL_ENTRY( MINANIMATE, TRUE, METRICS_KEY, "MinAnimate" );
+ static BOOL_ENTRY( MOUSEBUTTONSWAP, FALSE, MOUSE_KEY, "SwapMouseButtons" );
+ static BOOL_ENTRY( POWEROFFACTIVE, FALSE, DESKTOP_KEY, "PowerOffActive" );
+ static BOOL_ENTRY( SCREENREADER, FALSE, SCREENREADER_KEY, "On" );
+@@ -6859,18 +6860,21 @@
+     case SPI_GETANIMATION:
+     {
+         ANIMATIONINFO *anim_info = ptr;
++        BOOL animate;
+ 
+-	/* Tell it "disabled" */
+-	if (anim_info && anim_info->cbSize == sizeof(ANIMATIONINFO))
+-        {
+-            /* Minimize and restore animation is disabled (nonzero == enabled) */
+-	    anim_info->iMinAnimate = 0;
+-            ret = TRUE;
+-        }
+-	break;
++        if (anim_info && anim_info->cbSize == sizeof(ANIMATIONINFO) &&
++            (ret = get_entry( &entry_MINANIMATE, 0, &animate )))
++            anim_info->iMinAnimate = animate;
++        break;
+     }
++    case SPI_SETANIMATION:
++    {
++        const ANIMATIONINFO *anim_info = ptr;
+ 
+-    WINE_SPI_WARN(SPI_SETANIMATION);
++        if (anim_info && anim_info->cbSize == sizeof(ANIMATIONINFO))
++            ret = set_entry( &entry_MINANIMATE, anim_info->iMinAnimate != 0, NULL, winini );
++        break;
++    }
+ 
+     case SPI_GETFONTSMOOTHING:
+         ret = get_entry( &entry_FONTSMOOTHING, val, ptr );
