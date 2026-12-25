@@ -42,7 +42,13 @@ static int stats(char **names, int nn)
     if (d) closedir(d); if (!any) printf("translation: no counters in /dev/shm\n"); return 0;
 }
 /* ---- samples */
-struct sample { int pid, tid; uint64_t ip, user, caller; uint8_t kernel; };
+struct sample { int pid, tid; uint64_t ip, user, caller, caller2, r[4]; uint8_t kernel; };
+/* registers: x9 and x17 (target of a call), x22 (address that FEX looks for in ContextImpl::CompileBlock), x30 */
+#ifdef __aarch64__
+static const int regs[4] = {9, 17, 22, 30};
+#else
+static const int regs[4] = {0, 1, 2, 8};
+#endif
 static struct sample *S; static size_t nS, mS;
 static struct { int pid, want; char name[40]; } *P; static int nP; static struct { int pid; long n; } others[4096]; static int nO; static long total, idle;
 static char **N; static int nN;
@@ -64,7 +70,8 @@ static void drain(struct ring *r)
         if (!wanted(pid)) { int k; for (k = 0; k < nO; k++) if (others[k].pid == pid) break; if (k < 4096) { if (k == nO) others[nO++].pid = pid; others[k].n++; } continue; }
         if (nS == mS) S = realloc(S, (mS = mS ? mS * 2 : 65536) * sizeof *S);
         struct sample *s = &S[nS++]; memset(s, 0, sizeof *s); s->pid = pid; s->tid = tid; s->ip = ip; s->kernel = (h.misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL;
-        int user = !s->kernel, got = 0; for (i = 0; i < n && got < 2; i++) { if (c[i] == PERF_CONTEXT_USER) { user = 1; continue; } if (c[i] >= PERF_CONTEXT_MAX) { user = 0; continue; } if (user) { if (!got) s->user = c[i]; else s->caller = c[i]; got++; } }
+        int user = !s->kernel, got = 0; for (i = 0; i < n && got < 3; i++) { if (c[i] == PERF_CONTEXT_USER) { user = 1; continue; } if (c[i] >= PERF_CONTEXT_MAX) { user = 0; continue; } if (user) { if (!got) s->user = c[i]; else if (got == 1) s->caller = c[i]; else s->caller2 = c[i]; got++; } }
+        uint64_t *rg = c + n; if ((char *)(rg + 1) <= buf + h.size && *rg++) for (i = 0; i < 4 && (char *)(rg + 1) <= buf + h.size; i++) s->r[i] = *rg++;
         if (!s->kernel && !s->user) s->user = ip; }
     __atomic_store_n(&r->m->data_tail, tail, __ATOMIC_RELEASE);
 }
@@ -91,7 +98,7 @@ static void kernel_names(void)
 }
 static const char *kname(uint64_t ip) { int lo = 0, hi = nK - 1; if (!nK) return "kernel"; while (lo < hi) { int m = (lo + hi + 1) / 2; if (K[m].a <= ip) lo = m; else hi = m - 1; } return K[lo].n; }
 static int cmpk(const void *a, const void *b) { uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b; return x < y ? -1 : x > y; }
-struct line { char s[460]; long n; }; static struct line *Ls; static int nL, mL;
+struct line { char s[700]; long n; }; static struct line *Ls; static int nL, mL;
 static int cmps(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
 static int cmpl(const void *a, const void *b) { long x = ((struct line *)a)->n, y = ((struct line *)b)->n; return x > y ? -1 : x < y; }
 static void table(FILE *o, const char *tag, char **v, size_t n, int max)
@@ -104,9 +111,10 @@ int main(int c, char **v)
     if (c > 2 && !strcmp(v[1], "stats")) return stats(v + 2, c - 2);
     if (c < 4) return 2;
     double sec = atof(v[1]); N = v + 3; nN = c - 3; int cpus = sysconf(_SC_NPROCESSORS_CONF), n = 0, soft = 0; struct ring *r = calloc(cpus, sizeof *r); struct pollfd *pf = calloc(cpus, sizeof *pf);
-    struct perf_event_attr a = {.size = sizeof a, .type = PERF_TYPE_HARDWARE, .config = PERF_COUNT_HW_CPU_CYCLES, .freq = 1, .sample_freq = 1000, .sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN, .disabled = 1, .exclude_hv = 1, .watermark = 1, .wakeup_watermark = 1 << 18, .sample_max_stack = 40};
+    struct perf_event_attr a = {.size = sizeof a, .type = PERF_TYPE_HARDWARE, .config = PERF_COUNT_HW_CPU_CYCLES, .freq = 1, .sample_freq = 1000, .sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN | PERF_SAMPLE_REGS_USER, .disabled = 1, .exclude_hv = 1, .watermark = 1, .wakeup_watermark = 1 << 18, .sample_max_stack = 40};
     a.type = PERF_TYPE_SOFTWARE; a.config = PERF_COUNT_SW_CPU_CLOCK; soft = 1; /* time, not cycles: the cores have different speeds */
-    for (int i = 0; i < cpus; i++) { int fd = syscall(SYS_perf_event_open, &a, -1, i, -1, PERF_FLAG_FD_CLOEXEC); if (fd < 0) { if (!i) { printf("prof: the kernel refused: %s\n", strerror(errno)); return 1; } continue; }
+    for (int i = 0; i < cpus; i++) { if (!i) for (int k = 0; k < 4; k++) a.sample_regs_user |= 1ull << regs[k];
+        int fd = syscall(SYS_perf_event_open, &a, -1, i, -1, PERF_FLAG_FD_CLOEXEC); if (fd < 0) { if (!i) { printf("prof: the kernel refused: %s\n", strerror(errno)); return 1; } continue; }
         r[n].m = mmap(NULL, (size_t)(PAGES + 1) * sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (r[n].m == MAP_FAILED) { printf("prof: no memory for the samples: %s\n", strerror(errno)); return 1; } r[n].fd = fd; pf[n].fd = fd; pf[n].events = POLLIN; n++; }
     for (int i = 0; i < n; i++) ioctl(r[i].fd, PERF_EVENT_IOC_ENABLE, 0);
     double t0 = now(), tf = t0; while (now() - t0 < sec * 1000) { poll(pf, n, 100); for (int i = 0; i < n; i++) drain(&r[i]); if (now() - tf > 300) { forget(); tf = now(); } }
@@ -116,10 +124,10 @@ int main(int c, char **v)
     for (int k = 0; k < nO; k++) { char p[64], b[64] = "?"; FILE *f; snprintf(p, sizeof p, "/proc/%d/comm", others[k].pid); if ((f = fopen(p, "r"))) { if (fgets(b, sizeof b, f)) b[strcspn(b, "\n")] = 0; fclose(f); } if (others[k].n * 200 > total) fprintf(o, "OTHER %ld %s\n", others[k].n, b); }
     char **t = malloc((nS + 1) * sizeof *t), **m = malloc((nS + 1) * sizeof *m), **g = malloc((nS + 1) * sizeof *g);
     for (int k = 0; k < nP; k++) { if (!P[k].want) continue; struct map *mp; int nm = maps(P[k].pid, &mp); size_t q = 0; if (!nm) fprintf(o, "NOTE the program %s ended before its map was read\n", P[k].name);
-        for (size_t i = 0; i < nS; i++) if (S[i].pid == P[k].pid) { char x[200], y[200], z[460]; int th = S[i].tid == S[i].pid ? 0 : S[i].tid; char cm[40] = "main"; if (th) { static int lt; static char ln[40]; if (lt != th) { char p[64]; FILE *f; snprintf(p, sizeof p, "/proc/%d/task/%d/comm", S[i].pid, th); strcpy(ln, "ended"); if ((f = fopen(p, "r"))) { if (fgets(ln, 30, f)) ln[strcspn(ln, "\n")] = 0; fclose(f); } for (char *w = ln; *w; w++) if (*w == ' ') *w = '_'; lt = th; } snprintf(cm, sizeof cm, "%s:%d", ln, th); }
-                place(mp, nm, S[i].kernel ? S[i].user : S[i].ip, x); place(mp, nm, S[i].caller, y); snprintf(z, sizeof z, "%s %s", P[k].name, cm); t[q] = strdup(z);
+        for (size_t i = 0; i < nS; i++) if (S[i].pid == P[k].pid) { char x[200], y[200], z[1100]; int th = S[i].tid == S[i].pid ? 0 : S[i].tid; char cm[40] = "main"; if (th) { static int lt; static char ln[40]; if (lt != th) { char p[64]; FILE *f; snprintf(p, sizeof p, "/proc/%d/task/%d/comm", S[i].pid, th); strcpy(ln, "ended"); if ((f = fopen(p, "r"))) { if (fgets(ln, 30, f)) ln[strcspn(ln, "\n")] = 0; fclose(f); } for (char *w = ln; *w; w++) if (*w == ' ') *w = '_'; lt = th; } snprintf(cm, sizeof cm, "%s:%d", ln, th); }
+                place(mp, nm, S[i].kernel ? S[i].user : S[i].ip, x); place(mp, nm, S[i].caller, y); char y2[200] = "", ex[700] = ""; if (S[i].kernel) place(mp, nm, S[i].caller2, y2); if (strstr(x, "libarm64ecfex")) { char q1[200], q2[200], q3[200]; place(mp, nm, S[i].r[0], q1); place(mp, nm, S[i].r[2], q2); place(mp, nm, S[i].r[3], q3); snprintf(ex, sizeof ex, " || x9 %s ; x22 %s ; lr %s", q1, q2, q3); } snprintf(z, sizeof z, "%s %s", P[k].name, cm); t[q] = strdup(z);
                 char mod[200]; snprintf(mod, sizeof mod, "%s", x); mod[strcspn(mod, " ")] = 0; snprintf(z, sizeof z, "%s %s %s", th ? "other" : "main", S[i].kernel ? "K" : "U", mod); m[q] = strdup(z);
-                snprintf(z, sizeof z, "%s %s %s | %s", th ? "other" : "main", S[i].kernel ? kname(S[i].ip) : "U", x, y); g[q++] = strdup(z); }
+                snprintf(z, sizeof z, "%s %s %s | %s%s%s%s", th ? "other" : "main", S[i].kernel ? kname(S[i].ip) : "U", x, y, y2[0] ? " | " : "", y2, ex); g[q++] = strdup(z); }
         if (q < 20) continue; fprintf(o, "PROGRAM %s samples %zu\n", P[k].name, q); table(o, "T", t, q, 14); table(o, "M", m, q, 60); table(o, "G", g, q, 1500); }
     fclose(o); printf("prof: %zu samples of Office in %.0f s\n", nS, sec); return 0;
 }

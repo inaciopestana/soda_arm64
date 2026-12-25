@@ -13,6 +13,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with: {fetch-depth: 3}
       - name: packages
         run: |
           sudo apt-get update -qq

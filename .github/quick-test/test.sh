@@ -1,33 +1,23 @@
 #!/usr/bin/env bash
-# the profiler with Wine on ARM64, and more programs with the disk cache of FEX
+# cost of each passage between native ARM64EC and x64 code: published FEX, its L2 cache switched on, and the patched one
 Q="$1"; here="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$Q/out"
-R="$(ls -d "$Q"/runners/soda-*-aarch64 | head -1)"; gcc -O2 -w -o "$Q/prof" "$here/prof.c"
-sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null
-export WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder=d;mscoree=d;mshtml=d" WINEPREFIX="$Q/pfx" FEX_APP_CONFIG="$R/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$R/share/fex-emu"
-timeout 300 "$R/bin/wine" wineboot -u >/dev/null 2>&1
-B="$(dirname "$(ls -d "$Q"/llvm/*/bin/clang++.exe | head -1)")"; cd "$Q/out"; W="Z:${Q//\//\\}\\fexcache\\"
-for i in $(seq 40); do echo "#include <regex>"; done > /dev/null
+R="$(ls -d "$Q"/runners/soda-*-aarch64 | head -1)"; N="$Q/runners/new"; cp -al "$R" "$N"; cp --remove-destination "$here/libarm64ecfex.dll" "$N/lib/wine/aarch64-windows/"
+gcc -O2 -w -o "$Q/prof" "$here/prof.c"; sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null; grep -m1 -E "CPU part" /proc/cpuinfo; grep -m1 Features /proc/cpuinfo | tr ' ' '\n' | grep -E "afp|lrcpc|sve" | tr '\n' ' '; echo
+export WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder=d;mscoree=d;mshtml=d"
+go() { local r="$1"; shift; WINEPREFIX="$Q/pfx-$(basename "$r")" FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu" timeout 300 "$r/bin/wine" "$@"; }
+for r in "$R" "$N"; do go "$r" wineboot -u >/dev/null 2>&1; done
+cd "$here"
+for i in 1 2; do
+  echo "published:               $(go "$R" ./bench.exe 2000000 2>/dev/null)"
+  echo "published, L2 on:        $(FEX_DISABLEL2CACHE=0 go "$R" ./bench.exe 2000000 2>/dev/null)"
+  echo "published, no counters:  $(FEX_PROFILESTATS=0 go "$R" ./bench.exe 2000000 2>/dev/null)"
+  echo "patched:                 $(go "$N" ./bench.exe 2000000 2>/dev/null)"
+  echo "patched, L2 on:          $(FEX_DISABLEL2CACHE=0 go "$N" ./bench.exe 2000000 2>/dev/null)"
+done
+cd "$Q/out"; rm -f p.txt; ( sleep 2; "$Q/prof" 3 p.txt bench.exe ) & go "$R" "$here/bench.exe" 9000000 >/dev/null 2>&1; wait; head -24 p.txt | cut -c1-330
+C="$(ls -d "$Q"/llvm/*/bin/clang++.exe | head -1)"
 printf '#include <regex>\n#include <map>\n#include <iostream>\n#include <functional>\nint main(){std::regex r("a(b|c)*d");std::cout<<std::regex_match("abcd",r);}\n' > a.cpp
-rm -f profile.txt; ( sleep 1; "$Q/prof" 5 profile.txt clang wineserver; "$Q/prof" stats clang ) & timeout 300 "$R/bin/wine" "$B/clang++.exe" -target x86_64-w64-mingw32 -O2 -c a.cpp a.cpp a.cpp -o /dev/null 2>/dev/null; timeout 300 "$R/bin/wine" "$B/clang++.exe" -target x86_64-w64-mingw32 -O2 -c a.cpp -o a.o; wait
-head -60 profile.txt
-echo "== python and sqlite, x64, with threads: same output without the cache, filling it, and with it"
-curl -fsSL -o py.zip https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip && mkdir -p py && unzip -qo py.zip -d py
-cat > t.py <<'X'
-import hashlib, json, random, re, sqlite3, struct, threading, zlib, decimal, fractions, math, time
-random.seed(5); out = []
-def job(k):
-    r = random.Random(k); h = hashlib.sha256(); d = bytes(r.randrange(256) for _ in range(60000))
-    for _ in range(6): h.update(zlib.decompress(zlib.compress(d, 6))); d = d[::-1]
-    v = [r.random() * 1e6 - 5e5 for _ in range(4000)]; v.sort(); h.update(struct.pack("<%dd" % len(v), *v)); h.update(repr([math.sin(x) * math.exp(-abs(x) / 1e5) for x in v]).encode())
-    h.update(json.dumps({str(i): [i, -i, i / 7] for i in range(900)}).encode()); h.update(repr(re.findall(r"(\w)(\d+)", "a1b22c333" * 500)).encode())
-    h.update(str(sum(decimal.Decimal(i) / 7 for i in range(1, 400))).encode()); h.update(str(sum(fractions.Fraction(1, i) for i in range(1, 120))).encode()); h.update(str(pow(3, 5000 + k, 10**200 + 7)).encode())
-    c = sqlite3.connect(":memory:"); c.execute("create table t(a integer, b text, c real)"); c.executemany("insert into t values(?,?,?)", ((i, str(r.randrange(10**9)), r.random()) for i in range(4000))); h.update(repr(c.execute("select b, sum(a), round(avg(c), 9) from t group by substr(b, 1, 2) order by b limit 60").fetchall()).encode())
-    out.append((k, h.hexdigest()))
-ts = [threading.Thread(target=job, args=(k,)) for k in range(6)]; [t.start() for t in ts]; [t.join() for t in ts]
-print(hashlib.sha256(repr(sorted(out)).encode()).hexdigest()[:24])
-X
-p() { local a b; a=$(date +%s%N); o=$(env "$@" timeout 600 "$R/bin/wine" py/python.exe t.py 2>/dev/null | tr -d '\r'); b=$(date +%s%N); echo "  $o $(( (b-a)/1000000 )) ms"; }
-for i in 1 2; do p A=1; done; for i in 1 2 3 4; do p FEX_DISKCACHE=1 FEX_DISKCACHEPATH="$W"; done; python3 -c "import sys" ; python3 t.py
-echo "== start of a small program, 5 times each"
-for m in off on; do for i in 1 2 3 4 5; do a=$(date +%s%N); if [ $m = on ]; then export FEX_DISKCACHE=1 FEX_DISKCACHEPATH="$W"; else unset FEX_DISKCACHE FEX_DISKCACHEPATH; fi; timeout 60 "$R/bin/wine" py/python.exe -c "print(1)" >/dev/null 2>&1; b=$(date +%s%N); echo -n "$m $(( (b-a)/1000000 )) "; done; echo; done
-du -sh "$Q/fexcache"; rm -rf py py.zip *.o
+for i in 1 2 3; do for k in "R $R 1" "R+L2 $R 0" "N $N 1" "N+L2 $N 0"; do set -- $k; a=$(date +%s%N); FEX_DISABLEL2CACHE=$3 go "$2" "$C" -target x86_64-w64-mingw32 -O2 -c a.cpp -o a.o 2>/dev/null; b=$(date +%s%N); echo "clang $1 $(( (b-a)/1000000 )) ms $(sha256sum a.o | cut -c1-12)"; done; done
+curl -fsSL -o py.zip https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip && mkdir -p py && unzip -qo py.zip -d py; git -C "$here" show HEAD~1:.github/quick-test/test.sh | sed -n "/^cat > t.py/,/^X$/p" | sed '1d;$d' > t.py; wc -l t.py
+for i in 1 2 3; do for k in "R $R 1" "R+L2 $R 0" "N $N 1" "N+L2 $N 0"; do set -- $k; a=$(date +%s%N); o=$(FEX_DISABLEL2CACHE=$3 go "$2" py/python.exe t.py 2>/dev/null | tr -d '\r'); b=$(date +%s%N); echo "python $1 $(( (b-a)/1000000 )) ms $o"; done; done
+rm -rf py py.zip *.o
