@@ -1,0 +1,52 @@
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..2f4711e 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -173,6 +173,29 @@ void Dispatcher::EmitDispatcher() {
+   ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+   (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
+ 
++#ifdef ARCHITECTURE_arm64ec
++  // Branches between x86 blocks check the L1 cache inline before they come here, but every call or return from native
++  // ARM64EC code enters above without looking at it. Without this, and with the L2 cache disabled (default), each one of
++  // those transitions ends up in ContextImpl::CompileBlock only to find the block in the L1 cache.
++  {
++    ARMEmitter::ForwardLabel L1Miss;
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++
++    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // L1Mask is pre-shifted.
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
++
++    // Note: sub+cbnz used over cmp+br to preserve flags.
++    sub(TMP2, TMP2, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &L1Miss);
++    br(TMP4);
++    (void)Bind(&L1Miss);
++  }
++#endif
++
+   ARMEmitter::ForwardLabel NoBlock;
+ 
+   if (DisableL2Cache()) {
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index ce36c1d..113491d 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,13 @@ BeginSimulation:
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // Writing FPCR is slow and those bits are only ever set on CPUs with FEAT_AFP, so skip it when there is nothing to clear.
+   mrs x17, fpcr
++  tst x17, #6 // NEP + AH
++  b.eq 1f
+   and x17, x17, #~6 // NEP + AH
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
