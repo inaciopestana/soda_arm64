@@ -18,16 +18,9 @@ for r in "$R" "$N"; do
   cp "$r/share/office365/windows.ui.2108.dll" "$Q/pfx-$(basename "$r")/drive_c/windows/system32/windows.ui.2108.dll"
   echo "== $(basename "$r")"; WINEDEBUG=+loaddll go "$r" 2 1 2>&1 | grep -a -i "windows.ui\|no dll" | head -4
 done
-export STEP=430
-for seed in 4 5; do
-  go "$R" 90 $seed > "$Q/out/old$seed.txt" 2> "$Q/out/old$seed.err"; LD_PRELOAD="$Q/noshm.so" go "$N" 90 $seed > "$Q/out/new$seed.txt" 2> "$Q/out/new$seed.err"
-  echo "seed $seed: old $(wc -l < "$Q/out/old$seed.txt") new $(wc -l < "$Q/out/new$seed.txt") different: $(diff "$Q/out/old$seed.txt" "$Q/out/new$seed.txt" | grep -c '^<') $(diff "$Q/out/old$seed.txt" "$Q/out/new$seed.txt" | grep '^<' | head -4 | cut -c1-60 | tr '\n' ';')"
-done
-unset STEP
-for i in 1 2; do
-  echo "old:              $(go "$R" 100 7 1 2>/dev/null)"
-  echo "new, socket:      $(LD_PRELOAD="$Q/noshm.so" WINE_X11_SHM_FD=0 go "$N" 100 7 1 2>/dev/null)"
-  echo "new, descriptor:  $(LD_PRELOAD="$Q/noshm.so" WINE_UI_PERF="Z:$(echo "$Q" | tr / '\\')\\out\\perf.txt" go "$N" 100 7 1 2>/dev/null)"
-done
-tail -5 "$Q/out/perf.txt"
-WINEDEBUG=+bitblt LD_PRELOAD="$Q/noshm.so" go "$N" 2 2 2>&1 | grep -a "shared memory" | head -2
+sha256sum "$Q/ui/lib/wine/aarch64-windows/windows.ui.dll" "$R/share/office365/windows.ui.2108.dll" "$N/share/office365/windows.ui.2108.dll" "$Q"/pfx-*/drive_c/windows/system32/windows.ui.2108.dll
+echo "old: $(go "$R" 100 7 1 2>/dev/null)"
+echo "new: $(WINE_UI_PERF='C:\perf.txt' go "$N" 100 7 1 2>/dev/null)"
+ls -la "$Q/pfx-trial/drive_c"; tail -5 "$Q/pfx-trial/drive_c/perf.txt"
+WINEDEBUG=+file,+environ WINE_UI_PERF='C:\perf.txt' go "$N" 6 7 1 2>&1 | grep -a -i "perf" | head
+cp -a "$Q/pfx-trial/drive_c/windows/system32/windows.ui.2108.dll" "$Q/out/"
