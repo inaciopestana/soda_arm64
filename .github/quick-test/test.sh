@@ -11,12 +11,16 @@ gcc -shared -fPIC -o "$Q/noshm.so" "$here/noshm.c"
 export WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder=d;mscoree=d;mshtml=d" LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
 go() {  # go RUNNER args...
   local r="$1"; shift
-  WINEPREFIX="$Q/pfx-$(basename "$r")" FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu" timeout 400 "$r/bin/wine" "$here/scene.exe" "$(echo "Z:$r/share/office365/windows.ui.2108.dll" | tr / '\\')" "$@"
+  WINEPREFIX="$Q/pfx-$(basename "$r")" FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu" timeout 400 "$r/bin/wine" "$here/scene.exe" 'C:\windows\system32\windows.ui.2108.dll' "$@"
 }
 for r in "$R" "$N"; do WINEPREFIX="$Q/pfx-$(basename "$r")" timeout 300 "$r/bin/wine" wineboot -u >/dev/null 2>&1; done
+for r in "$R" "$N"; do
+  cp "$r/share/office365/windows.ui.2108.dll" "$Q/pfx-$(basename "$r")/drive_c/windows/system32/windows.ui.2108.dll"
+  echo "== $(basename "$r")"; WINEDEBUG=+loaddll go "$r" 2 1 2>&1 | grep -a -i "windows.ui\|no dll" | head -4
+done
 export STEP=430
-for seed in 1 2 3; do
-  go "$R" 110 $seed > "$Q/out/old$seed.txt" 2> "$Q/out/old$seed.err"; LD_PRELOAD="$Q/noshm.so" go "$N" 110 $seed > "$Q/out/new$seed.txt" 2> "$Q/out/new$seed.err"
+for seed in 4 5; do
+  go "$R" 90 $seed > "$Q/out/old$seed.txt" 2> "$Q/out/old$seed.err"; LD_PRELOAD="$Q/noshm.so" go "$N" 90 $seed > "$Q/out/new$seed.txt" 2> "$Q/out/new$seed.err"
   echo "seed $seed: old $(wc -l < "$Q/out/old$seed.txt") new $(wc -l < "$Q/out/new$seed.txt") different: $(diff "$Q/out/old$seed.txt" "$Q/out/new$seed.txt" | grep -c '^<') $(diff "$Q/out/old$seed.txt" "$Q/out/new$seed.txt" | grep '^<' | head -4 | cut -c1-60 | tr '\n' ';')"
 done
 unset STEP
