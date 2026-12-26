@@ -8,7 +8,7 @@ Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/in
 
 ## The slide show of PowerPoint on two monitors
 
-New since `soda-office365-r6`: the slides fill the external monitor, and the presenter view with the notes and the next slide stays on the main one. Choose **Automatic** (or the external monitor) in *Slide Show → Monitor*. Confirmed on the tablet with the second monitor of [this Termux:X11](https://github.com/inaciopestana/termux-x11-no_pinch/tree/second-monitor). Before:
+New since `soda-office365-r6`: the slides fill the external monitor, and the presenter view with the notes and the next slide stays on the main one. Choose **Automatic** (or the external monitor) in *Slide Show → Monitor*. Confirmed on the tablet with the second monitor of [this Termux:X11](https://github.com/inaciopestana/Office365_on_ARM64_Termux/blob/main/docs/02b-termux-x11-no-pinch.md#second-monitor). Before:
 
 - opening the list *Monitor* froze PowerPoint for good;
 - the presenter view was created on one monitor and jumped to the one with the pointer;
