@@ -24,6 +24,10 @@ jobs:
         run: |
           mkdir -p "$HOME/q/r6"; cd "$HOME/q/r6"; gh release download soda-office365-r6 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
           sha256sum -c *.sha256; unzip -q soda-office365-arm64.zip; bash soda-office365-arm64/install.sh "$HOME/q/new"
+      - name: the build
+        run: |
+          mkdir -p "$HOME/q/dl" "$HOME/q/build"; cd "$HOME/q/dl"; gh run download 51876602979 -R "$GITHUB_REPOSITORY"; find . -type f | head -20
+          for f in $(find . -name 'soda-*aarch64*.tar.*' ! -name '*.sha*'); do tar xf "$f" -C "$HOME/q/build"; break; done; ls "$HOME/q/build"
       - name: compare
         run: dbus-run-session -- bash .github/quick-test/test.sh "$HOME/q" 2>&1 | tee "$HOME/q/log.txt"
       - name: publish on a branch
