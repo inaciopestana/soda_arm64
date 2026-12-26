@@ -4,7 +4,7 @@ sudo sh -c "Xorg :9 -config $H/xorg.conf -noreset -ac -nolisten tcp vt7 > /tmp/x
 FB=$(xrandr | sed -nE "s/^DUMMY0 connected (primary )?([0-9]+x[0-9]+)\+.*/\2/p"); echo "main $FB"
 xfwm4 --compositor=off > /dev/null 2>&1 & sleep 2
 B=$(dirname $(dirname $(find $Q/build -path '*/bin/wine' | head -1))); echo "build $B"
-cp -al $R $Q/trial; for f in aarch64-unix/winex11.so aarch64-unix/win32u.so aarch64-windows/uiautomationcore.dll x86_64-windows/uiautomationcore.dll i386-windows/uiautomationcore.dll; do if [ -f $B/lib/wine/$f ]; then cp --remove-destination $B/lib/wine/$f $Q/trial/lib/wine/$f; ls -la $Q/trial/lib/wine/$f | awk '{print $5, $9}'; else echo "missing $f"; fi; done
+cp -al $R $Q/trial; for f in aarch64-unix/winex11.so aarch64-unix/win32u.so aarch64-windows/uiautomationcore.dll x86_64-windows/uiautomationcore.dll i386-windows/uiautomationcore.dll; do if [ -f $B/lib/wine/$f ]; then cp --remove-destination $B/lib/wine/$f $Q/trial/lib/wine/$f; install -D $B/lib/wine/$f $O/files/lib/wine/$f; ls -la $Q/trial/lib/wine/$f | awk '{print $5, $9}'; else echo "missing $f"; fi; done
 chmod +x $H/*.arm64; mkdir -p /tmp/w; cp $H/*.exe /tmp/w/
 for v in released corrected; do
   [ $v = corrected ] && R=$Q/trial; export WINEPREFIX=$Q/p-$v FEX_APP_CONFIG=$R/share/fex-emu/Config.json FEX_APP_CONFIG_LOCATION=$R/share/fex-emu WINEDLLOVERRIDES="winemenubuilder=d;mscoree,mshtml=" WINEDEBUG=-all
