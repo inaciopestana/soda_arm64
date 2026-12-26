@@ -6,6 +6,14 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## The slide show of PowerPoint on two monitors
+
+New since `soda-office365-r6`: the slides fill the external monitor, and the presenter view with the notes and the next slide stays on the main one. Choose **Automatic** (or the external monitor) in *Slide Show → Monitor*. Confirmed on the tablet with the second monitor of [this Termux:X11](https://github.com/inaciopestana/termux-x11-no_pinch/tree/second-monitor). Before:
+
+- opening the list *Monitor* froze PowerPoint for good;
+- the presenter view was created on one monitor and jumped to the one with the pointer;
+- programs were told that only the internal screen was in use, and not told when a monitor was plugged in or out.
+
 ## The icons have their colors
 
 New since `soda-office365-r5`: about half of the colored icons of the ribbon and the menus were drawn in a single color, and the dotted lines of the border icons were only some loose dots. Office keeps these icons in color fonts that list them out of order, and Wine did not find 2,745 of the 5,520 in the main one. Now it finds all of them.
@@ -39,7 +47,7 @@ To go back, use the release [`soda-office365-r3`](https://github.com/inaciopesta
 
 ## Fixes
 
-On top of Soda 39 for Office (patches `*-office-01` to `*-office-14`, `*-office-22` and `*-office-23`, plus the earlier ones in the same folder):
+On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22` to `*-office-26`, plus the earlier ones in the same folder):
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|
@@ -57,6 +65,9 @@ On top of Soda 39 for Office (patches `*-office-01` to `*-office-14`, `*-office-
 | `dwrite` | the colors of a glyph were not found in fonts that list them out of order | half of the icons without color, border icons without their dotted lines |
 | `win32u` | the animation of windows was always reported as off | no animations in Excel |
 | `win32u` | menus with old ClearType text (option `SmoothText`, set by the installer) | color fringes in the letters of menus and boxes |
+| `uiautomationcore` | an event could be added twice to its list, and raising it never ended | PowerPoint froze when the list of monitors was opened |
+| `winex11` | a new full screen window with the maximized style did not tell its position | presenter view and slides on the same monitor |
+| `win32u`, `winex11` | wrong answers about the layout and the kind of the monitors, and no notice when one was plugged in or out | PowerPoint did not see an external monitor as such |
 
 Based on [Soda](https://github.com/bottlesdevs/wine) by the Bottles developers, Valve's Wine/Proton and [FEX-Emu](https://github.com/FEX-Emu/FEX). Wine is LGPL-2.1-or-later. No Microsoft files are included.
 
