@@ -1,0 +1,66 @@
+runner /home/runner/q/new/soda-11.0-39-experimental-05d8764-aarch64
+Screen 0: minimum 64 x 64, current 3968 x 1536, maximum 32767 x 32767
+DUMMY0 connected primary 2048x1536+0+0 0mm x 0mm
+DUMMY1 connected 1920x1080+2048+0 0mm x 0mm
+main 2048x1536
+dbus-daemon[3005]: [session uid=1001 pid=3005] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1001 pid=3029 comm="xfwm4 --compositor=off" label="unconfined")
+dbus-daemon[3005]: [session uid=1001 pid=3005] Successfully activated service 'org.a11y.Bus'
+dbus-daemon[3038]: Activating service name='org.a11y.atspi.Registry' requested by ':1.0' (uid=1001 pid=3029 comm="xfwm4 --compositor=off" label="unconfined")
+dbus-daemon[3005]: [session uid=1001 pid=3005] Activating service name='org.xfce.Xfconf' requested by ':1.2' (uid=1001 pid=3029 comm="xfwm4 --compositor=off" label="unconfined")
+dbus-daemon[3005]: [session uid=1001 pid=3005] Successfully activated service 'org.xfce.Xfconf'
+dbus-daemon[3038]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+build /home/runner/q/build/soda-11.0-39-experimental-03c4ffa-aarch64
+561328 /home/runner/q/trial/lib/wine/aarch64-unix/winex11.so
+2381184 /home/runner/q/trial/lib/wine/aarch64-unix/win32u.so
+1638400 /home/runner/q/trial/lib/wine/aarch64-windows/uiautomationcore.dll
+679936 /home/runner/q/trial/lib/wine/x86_64-windows/uiautomationcore.dll
+667648 /home/runner/q/trial/lib/wine/i386-windows/uiautomationcore.dll
+== released
+-- focus event, first window takes events: 0
+RESULT frozen while raising the focus event of step 2
+-- focus event, first window takes events: 1
+RESULT not frozen (told 2 times)
+-- slide on monitor 1, presenter on the other
+presenter before: 2048,0 1920x1080 style 86030000
+presenter shown: 2048,0 1920x1080 style 97030000
+slide: 0,0 2048x1536 style 96000000
+presenter: 0,0 2048x1536 style 97030000
+-- slide on monitor 2, presenter on the other
+presenter before: 0,0 2048x1536 style 86030000
+presenter shown: 0,0 2048x1536 style 97030000
+slide: 2048,0 1920x1080 style 96000000
+presenter: 0,0 2048x1536 style 97030000
+-- monitor out and in while a program runs
+query 0: 2 paths, topology 1, technology 80000000 80000000, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+query 0: 2 paths, topology 1, technology 80000000 80000000, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+-- monitor out while only the server lives
+wineserver: using server-side synchronization.
+query 0: 2 paths, topology 1, technology 80000000 80000000, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+query 0: 2 paths, topology 1, technology 80000000 80000000, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+== corrected
+-- focus event, first window takes events: 0
+RESULT not frozen (told 1 times)
+-- focus event, first window takes events: 1
+RESULT not frozen (told 2 times)
+-- slide on monitor 1, presenter on the other
+presenter before: 2048,0 1920x1080 style 86030000
+presenter shown: 2048,0 1920x1080 style 97030000
+slide: 0,0 2048x1536 style 96000000
+presenter: 2048,0 1920x1080 style 97030000
+-- slide on monitor 2, presenter on the other
+presenter before: 0,0 2048x1536 style 86030000
+presenter shown: 0,0 2048x1536 style 97030000
+slide: 2048,0 1920x1080 style 96000000
+presenter: 0,0 2048x1536 style 97030000
+-- monitor out and in while a program runs
+query 0: 2 paths, topology 4, technology 80000000 a, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+  WM_DISPLAYCHANGE 2048x1536, monitors now 1
+  WM_DISPLAYCHANGE 2048x1536, monitors now 2
+query 0: 2 paths, topology 4, technology 80000000 a, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+-- monitor out while only the server lives
+wineserver: using server-side synchronization.
+query 0: 2 paths, topology 4, technology 80000000 a, monitors: [0,0 2048x1536] [2048,0 1920x1080]
+query 0: 1 paths, topology 1, technology 80000000, monitors: [0,0 2048x1536]
+
+(xfconfd:3046): xfconfd-WARNING **: 01:53:11.412: Name org.xfce.Xfconf lost on the message dbus, exiting.
