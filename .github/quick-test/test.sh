@@ -1,14 +1,12 @@
-#!/usr/bin/env bash
-# the recorder of the animation trial, against a stand-in library
-Q="$1"; here="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$Q/out"; N="$(ls -d "$Q"/new/soda-*-aarch64 | head -1)"; F="$N-film"
-cp -a "$N" "$F"; cp --remove-destination "$here/wined3d.dll" "$here/user32.dll" "$F/lib/wine/aarch64-windows/"
-export WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder=d;mscoree=d;mshtml=d" WINEPREFIX="$Q/pfx" LIBGL_ALWAYS_SOFTWARE=1
-go() { FEX_APP_CONFIG="$F/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$F/share/fex-emu" timeout -s KILL 90 "$F/bin/wine" "$@" 2>&1 | tr -d '\r'; }
-go wineboot -u >/dev/null; cd "$here"; w() { printf 'Z:%s' "${1//\//\\}"; }
-export FRAMEREC_DLL="$(w "$here/framerec.dll")" FRAMEREC_OUT="$(w "$Q/out/plain")"
-echo "== stand-in library"; go ./host.exe
-echo "== forced"; TRIAL_MINANIMATE=1 TRIAL_DRAGFULL=1 FRAMEREC_FORCE=1 FRAMEREC_OUT="$(w "$Q/out/forced")" go ./host.exe
-echo "== Direct3D window"; FRAMEREC_OUT="$(w "$Q/out/window")" timeout 40 bash -c "$(declare -f go); F='$F'; go ./sw.exe" | tail -5
-for f in "$Q"/out/*; do echo "== $(basename "$f") $(wc -l < "$f") lines"; head -n 14 "$f"; echo ...; tail -n 5 "$f"; grep "^S" "$f" | head -n 12; done
-for f in "$Q"/out/*; do head -n 400 "$f" > "$f.short"; rm "$f"; done
-"$F/bin/wineserver" -k; "$F/bin/wineserver" -w
+# two monitors: the released Soda, and the copy with the trial user32.dll
+Q=$1; H=$(cd "$(dirname "$0")" && pwd); O=$Q/out; mkdir -p $O; R=$(ls -d $Q/new/*/ | head -1); R=${R%/}; [ -x $R/bin/wine ] || R=$(dirname $(dirname $(find $Q/new -path '*/bin/wine' | head -1))); echo "runner $R"
+sudo sh -c "Xorg :9 -config $H/xorg.conf -noreset -ac -nolisten tcp vt7 > /tmp/xo.log 2>&1 &"; sleep 4; export DISPLAY=:9; xrandr --addmode DUMMY1 1920x1080; xrandr --output DUMMY1 --mode 1920x1080 --right-of DUMMY0; xrandr | grep -E "^Screen|connected (primary )?[0-9]"
+xfwm4 --compositor=off > /dev/null 2>&1 & sleep 2
+cp -al $R $Q/trial; cp --remove-destination $H/user32.dll $Q/trial/lib/wine/aarch64-windows/; chmod +x $H/*.arm64; mkdir -p /tmp/w; cp $H/fakeppt.exe /tmp/w/POWERPNT.EXE; cp $H/q.exe $H/monwatch.exe /tmp/w/
+for v in released trial; do
+  [ $v = trial ] && R=$Q/trial; export WINEPREFIX=$Q/p-$v FEX_APP_CONFIG=$R/share/fex-emu/Config.json FEX_APP_CONFIG_LOCATION=$R/share/fex-emu WINEDLLOVERRIDES="winemenubuilder=d;mscoree,mshtml=" SteamAppId=office365-powerpnt; [ $v = trial ] && export FAKEOK=1
+  WINEDEBUG=-all timeout 200 $R/bin/wine wineboot -u > /dev/null 2>&1; echo "== $v"; WINEDEBUG=err+all timeout 90 $R/bin/wine /tmp/w/q.exe 2>&1 | grep -E "^[0-9]+ topo|^extend|^clone|^[0-9]+x|TRIAL" | cut -c1-240
+  rm -f /tmp/w/stop; WINE_STACKDUMP=2 WINEDEBUG=err+all $R/bin/wine /tmp/w/POWERPNT.EXE > $O/$v.log 2>&1 & 
+  ID=$($H/measure.arm64 window office365-powerpnt 60); echo "window $ID"; WINEDEBUG=-all $R/bin/wine /tmp/w/monwatch.exe "Z:\\tmp\\w\\follow.txt" "Z:\\tmp\\w\\stop" > /dev/null 2>&1 & sleep 5
+  $H/measure.arm64 key F5; sleep 4; echo "second: $($H/eye.arm64 where 2048 0 1920 1080)"; $H/measure.arm64 key Escape; sleep 1; touch /tmp/wine-stackdump; sleep 4; touch /tmp/w/stop; sleep 1; $R/bin/wineserver -k; sleep 2; cat /tmp/w/follow.txt | cut -c1-230; grep -c "dump_thread_stack" $O/$v.log
+done
