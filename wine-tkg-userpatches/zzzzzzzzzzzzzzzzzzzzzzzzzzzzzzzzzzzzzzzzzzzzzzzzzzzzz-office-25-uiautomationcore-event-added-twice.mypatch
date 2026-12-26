@@ -1,0 +1,25 @@
+uiautomationcore: do not add an event of another process twice to the list
+
+An event is added to the list when its advisers are told about it for the first
+time, which was decided by the index of the first new adviser being 0.  It is 0
+again when the providers seen so far had no adviser at all: the main window of
+PowerPoint has none and its drop-down lists have one.  The entry was then linked
+to itself, and the next focus event never came to an end: PowerPoint froze when
+the list of monitors of the slide show was opened.
+
+--- a/dlls/uiautomationcore/uia_event.c
++++ b/dlls/uiautomationcore/uia_event.c
+@@ -1090,9 +1090,11 @@
+ 
+     /*
+      * First call to advise events on a serverside provider, add it to the
+-     * events list so it can be raised.
++     * events list so it can be raised. The start index is 0 again when none of
++     * the earlier providers had an adviser: adding the event a second time
++     * would link its list entry to itself, and raising it would never end.
+      */
+-    if (!adviser_start_idx && advise_added && event->event_type == EVENT_TYPE_SERVERSIDE)
++    if (!event->event_map_entry && advise_added && event->event_type == EVENT_TYPE_SERVERSIDE)
+     {
+         hr = uia_event_map_add_event(event);
+         if (FAILED(hr))

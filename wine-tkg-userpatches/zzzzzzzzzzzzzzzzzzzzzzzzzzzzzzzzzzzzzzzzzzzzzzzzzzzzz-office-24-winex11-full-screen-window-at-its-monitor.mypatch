@@ -1,0 +1,26 @@
+winex11: create full screen windows at the monitor they were made for
+
+A window with WS_MAXIMIZE got no position in WM_NORMAL_HINTS.  Xfwm4 then places
+it at the monitor with the pointer, makes it full screen there, and Wine moves
+the window of the program along.  The presenter view of PowerPoint and the slide
+show ended up at the same monitor.  A window that covers a monitor now always
+tells its position.
+
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1163,6 +1163,15 @@
+             size_hints->flags |= PMinSize | PMaxSize;
+         }
+     }
++    else if (data->is_fullscreen && !(style & WS_MINIMIZE))
++    {
++        /* Without a position some window managers (Xfwm4) place a new window at the monitor with the
++         * pointer first, and make it fullscreen there and not at the monitor that it was created for. */
++        POINT pt = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
++        size_hints->x = pt.x;
++        size_hints->y = pt.y;
++        size_hints->flags |= PPosition;
++    }
+ 
+     window_set_wm_normal_hints( data, size_hints );
+     XFree( size_hints );

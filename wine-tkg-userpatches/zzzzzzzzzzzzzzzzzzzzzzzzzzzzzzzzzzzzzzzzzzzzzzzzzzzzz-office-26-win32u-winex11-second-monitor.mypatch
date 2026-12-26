@@ -1,0 +1,130 @@
+win32u, winex11: right answers when there is a second monitor
+
+- QueryDisplayConfig(QDC_DATABASE_CURRENT) said "internal only" for every layout.
+  It now says internal, clone or extend.
+- The technology of every target was "internal": now only that of the main one.
+- Programs get WM_DISPLAYCHANGE when a monitor is plugged in or out, as in Windows.
+- A monitor plugged in or out while no window was open, but some process still
+  kept the wineserver alive, was not noticed until all of them were gone.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2506,6 +2506,24 @@
+ }
+ 
+ /* display_lock must be held */
++static UINT count_active_sources( UINT *targets )
++{
++    struct monitor *monitor, *other;
++    UINT count = 0;
++
++    *targets = 0;
++    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
++    {
++        if (!monitor->source || !is_monitor_active( monitor )) continue;
++        ++*targets;
++        LIST_FOR_EACH_ENTRY( other, &monitors, struct monitor, entry )
++            if (other == monitor || (is_monitor_active( other ) && other->source == monitor->source)) break;
++        if (other == monitor) count++;
++    }
++    return count;
++}
++
++/* display_lock must be held */
+ static void monitor_virt_to_raw_ratio( struct monitor *monitor, UINT *num, UINT *den )
+ {
+     struct source *source = monitor->source;
+@@ -3935,14 +3953,17 @@
+     if (retrieve_flags != QDC_ONLY_ACTIVE_PATHS)
+         FIXME( "only returning active paths\n" );
+ 
++    if (!lock_display_devices( FALSE ))
++        return ERROR_GEN_FAILURE;
++
+     if (topology_id)
+     {
+-        FIXME( "setting toplogyid to DISPLAYCONFIG_TOPOLOGY_INTERNAL\n" );
+-        *topology_id = DISPLAYCONFIG_TOPOLOGY_INTERNAL;
+-    }
++        UINT count, targets;
+ 
+-    if (!lock_display_devices( FALSE ))
+-        return ERROR_GEN_FAILURE;
++        if ((count = count_active_sources( &targets )) > 1) *topology_id = DISPLAYCONFIG_TOPOLOGY_EXTEND;
++        else *topology_id = targets > 1 ? DISPLAYCONFIG_TOPOLOGY_CLONE : DISPLAYCONFIG_TOPOLOGY_INTERNAL;
++        TRACE( "%u sources, %u targets, topology %d\n", count, targets, *topology_id );
++    }
+ 
+     ret = ERROR_GEN_FAILURE;
+ 
+@@ -4637,6 +4658,13 @@
+ static void display_mode_changed( BOOL broadcast )
+ {
+     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
++    UINT old_count = 0, count = 0, targets;
++
++    if (!broadcast && lock_display_devices( FALSE ))
++    {
++        old_count = count_active_sources( &targets );
++        unlock_display_devices();
++    }
+ 
+     if (!update_display_cache( TRUE ))
+     {
+@@ -4649,9 +4677,21 @@
+         return;
+     }
+ 
++    if (!broadcast && lock_display_devices( FALSE ))
++    {
++        count = count_active_sources( &targets );
++        unlock_display_devices();
++    }
++
+     if (!broadcast)
++    {
+         send_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
+                       MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
++        /* programs look for the monitors again when one was plugged in or out */
++        if (count != old_count)
++            NtUserPostMessage( HWND_BROADCAST, WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
++                               MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
++    }
+     else
+     {
+         /* broadcast to all the windows as well if an application changed the display settings */
+@@ -8021,7 +8061,8 @@
+                         sizeof(monitor->source->gpu->luid) ))
+                 continue;
+ 
+-            target_name->outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
++            target_name->outputTechnology = is_monitor_primary( monitor ) ? DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
++                                                                          : DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+             snprintf( buffer, ARRAY_SIZE(buffer), "Display%u", monitor->output_id + 1 );
+             asciiz_to_unicode( target_name->monitorFriendlyDeviceName, buffer );
+             monitor_get_interface_name( monitor, target_name->monitorDevicePath );
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3419,6 +3428,22 @@
+         XFlush( data->display );
+         NtUserSetProp( hwnd, clip_window_prop, (HANDLE)data->clip_window );
+         X11DRV_DisplayDevices_RegisterEventHandlers();
++
++        /* Nobody was listening when a monitor was plugged in or out while other processes kept the
++         * wineserver alive without a desktop window, and what is stored there is still in use. */
++        if (!is_virtual_desktop() && X11DRV_DisplayDevices_SupportEventHandlers())
++        {
++            RECT virtual = NtUserGetVirtualScreenRect( MDT_RAW_DPI );
++            int screen = DefaultScreen( data->display );
++
++            if (virtual.right - virtual.left != DisplayWidth( data->display, screen ) ||
++                virtual.bottom - virtual.top != DisplayHeight( data->display, screen ))
++            {
++                TRACE( "monitors %s differ from the screen %dx%d\n", wine_dbgstr_rect( &virtual ),
++                       DisplayWidth( data->display, screen ), DisplayHeight( data->display, screen ) );
++                NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
++            }
++        }
+     }
+     return TRUE;
+ }
