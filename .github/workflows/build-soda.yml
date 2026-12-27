@@ -1961,11 +1961,9 @@ jobs:
           mkdir -p "$parent_test"
           TMPDIR="$parent_test" TMP="$parent_test" TEMP="$parent_test" \
             python3 .github/tests/test-wayland-parent.py /tmp/valve-wine/dlls/winewayland.drv/window.c "$parent_test"
+          # Office gets its license from the account: nothing here may answer "grace period" (#132 of the official Soda)
+          if grep -rn 'GRACE_PERIOD' /tmp/valve-wine/dlls/sppc /tmp/valve-wine/dlls/slc; then exit 1; fi
           grep -F '@ stdcall SLLoadApplicationPolicies(ptr ptr long ptr)' /tmp/valve-wine/dlls/sppc/sppc.spec
-          grep -F 'HRESULT WINAPI SLLoadApplicationPolicies' /tmp/valve-wine/dlls/sppc/sppc.c
-          for symbol in SL_I_OOB_GRACE_PERIOD SL_E_APPLICATION_POLICIES_MISSING SL_E_AUTHN_CHALLENGE_NOT_SET SL_E_AUTHN_CANT_VERIFY; do
-            grep -F "#define $symbol" /tmp/valve-wine/include/slerror.h
-          done
           grep -F '@ stdcall GetDispatcherQueueForCurrentThread(ptr)' /tmp/valve-wine/dlls/coremessaging/coremessaging.spec
           grep -F '@ stdcall CalculatePopupWindowPosition(ptr ptr long ptr ptr)' /tmp/valve-wine/dlls/user32/user32.spec
           grep -F '@ stdcall -syscall NtUserCalculatePopupWindowPosition(ptr ptr long ptr ptr)' /tmp/valve-wine/dlls/win32u/win32u.spec
@@ -4925,13 +4923,16 @@ jobs:
           cd "$BUNDLE_WORK/out"; name="$(cat name)"
           sha="$(tar -xJOf "soda-office365-arm64/$name.tar.xz" "$name/share/soda/build.json" | jq -r .source_identities.recipe.revision)"
           symbols="$(find "$BUNDLE_WORK/dl/new" -type f -name '*-symbols.tar.xz' -print -quit)"
-          sed "s/@NOME@/$name/g; s/@SHA@/$sha/g" "$GITHUB_WORKSPACE/.github/office-bundle/release-notes.md" > notes.md
+          # a tag with "-test" is a prerelease with notes of its own, never "Latest"
+          notes=release-notes.md; kind=(); title="Soda ARM64 for Office 365 ($TAG)"
+          case "$TAG" in *-test*) notes=release-notes-test.md; kind=(--prerelease --latest=false); title="TEST - $title" ;; esac
+          sed "s/@NOME@/$name/g; s/@SHA@/$sha/g" "$GITHUB_WORKSPACE/.github/office-bundle/$notes" > notes.md
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists" >&2; exit 1
           fi
           # no --target: GitHub refuses a tag on a commit whose workflow files differ from the default branch;
           # the notes name the exact source commit
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Soda ARM64 for Office 365 ($TAG)" --notes-file notes.md \
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${kind[@]}" --title "$title" --notes-file notes.md \
             soda-office365-arm64.zip soda-office365-arm64.zip.sha256 "$symbols"
 
   recovery:

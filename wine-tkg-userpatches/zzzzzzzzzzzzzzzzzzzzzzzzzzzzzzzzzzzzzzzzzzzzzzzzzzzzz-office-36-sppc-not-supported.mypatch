@@ -1,0 +1,111 @@
+sppc: Answer "not supported" from the licensing functions that Wine doesn't have.
+
+zz-sppc-application-policies.mypatch is gone, as in Soda 11.0-42 (bottlesdevs/wine #132): it told Office that its license was
+always in a grace period. Office has to get its license from the account that signs in. Without that patch these functions
+are exports without code, which stop the program that calls them. Now they return an error.
+
+diff --git a/dlls/sppc/sppc.c b/dlls/sppc/sppc.c
+index bfbf39c8..82ba1d84 100644
+--- a/dlls/sppc/sppc.c
++++ b/dlls/sppc/sppc.c
+@@ -509,3 +509,49 @@ HRESULT WINAPI SLPersistApplicationPolicies(const SLID *app, const SLID *product
+ 
+     return S_OK;
+ }
++
++/* These answer that the function is not supported. An export without code would stop the program instead. */
++
++HRESULT WINAPI SLConsumeRight(HSLC handle, const SLID *app, const SLID *product, PCWSTR right, void *reserved)
++{
++    FIXME("(%p %s %s %s %p) stub\n", handle, wine_dbgstr_guid(app), wine_dbgstr_guid(product),
++          debugstr_w(right), reserved);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLGetAuthenticationResult(HSLC handle, UINT *size, BYTE **value)
++{
++    FIXME("(%p %p %p) stub\n", handle, size, value);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLSetAuthenticationData(HSLC handle, UINT size, const BYTE *value)
++{
++    FIXME("(%p %u %p) stub\n", handle, size, value);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLGetPolicyInformation(HSLC handle, PCWSTR name, SLDATATYPE *type, UINT *size, BYTE **value)
++{
++    FIXME("(%p %s %p %p %p) stub\n", handle, debugstr_w(name), type, size, value);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLGetProductSkuInformation(HSLC handle, const SLID *product, PCWSTR name, SLDATATYPE *type,
++                                          UINT *size, BYTE **value)
++{
++    FIXME("(%p %s %s %p %p %p) stub\n", handle, wine_dbgstr_guid(product), debugstr_w(name), type, size, value);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLGetServiceInformation(HSLC handle, PCWSTR name, SLDATATYPE *type, UINT *size, BYTE **value)
++{
++    FIXME("(%p %s %p %p %p) stub\n", handle, debugstr_w(name), type, size, value);
++    return SL_E_NOT_SUPPORTED;
++}
++
++HRESULT WINAPI SLLoadApplicationPolicies(const SLID *app, const SLID *product, DWORD flags, void **policy)
++{
++    FIXME("(%s %s %#lx %p) stub\n", wine_dbgstr_guid(app), wine_dbgstr_guid(product), flags, policy);
++    return SL_E_NOT_SUPPORTED;
++}
+diff --git a/dlls/sppc/sppc.spec b/dlls/sppc/sppc.spec
+index 524de068..09035e20 100644
+--- a/dlls/sppc/sppc.spec
++++ b/dlls/sppc/sppc.spec
+@@ -18,7 +18,7 @@
+ @ stub SLpTriggerServiceWorker
+ @ stub SLpVLActivateProduct
+ @ stdcall SLClose(ptr)
+-@ stub SLConsumeRight
++@ stdcall SLConsumeRight(ptr ptr ptr wstr ptr)
+ @ stub SLDepositMigrationBlob
+ @ stub SLDepositOfflineConfirmationId
+ @ stub SLDepositOfflineConfirmationIdEx
+@@ -31,7 +31,7 @@
+ @ stub SLGetActiveLicenseInfo
+ @ stub SLGetApplicationInformation
+ @ stub SLGetApplicationPolicy
+-@ stub SLGetAuthenticationResult
++@ stdcall SLGetAuthenticationResult(ptr ptr ptr)
+ @ stub SLGetEncryptedPIDEx
+ @ stub SLGetGenuineInformation
+ @ stub SLGetInstalledProductKeyIds
+@@ -41,23 +41,23 @@
+ @ stdcall SLGetLicensingStatusInformation(ptr ptr ptr wstr ptr ptr)
+ @ stub SLGetPKeyId
+ @ stub SLGetPKeyInformation
+-@ stub SLGetPolicyInformation
++@ stdcall SLGetPolicyInformation(ptr wstr ptr ptr ptr)
+ @ stub SLGetPolicyInformationDWORD
+-@ stub SLGetProductSkuInformation
++@ stdcall SLGetProductSkuInformation(ptr ptr wstr ptr ptr ptr)
+ @ stdcall SLGetSLIDList(ptr long ptr long ptr ptr)
+-@ stub SLGetServiceInformation
++@ stdcall SLGetServiceInformation(ptr wstr ptr ptr ptr)
+ @ stdcall SLInstallLicense(ptr long ptr ptr)
+ @ stub SLInstallProofOfPurchase
+ @ stub SLInstallProofOfPurchaseEx
+ @ stub SLIsGenuineLocalEx
+-@ stub SLLoadApplicationPolicies
++@ stdcall SLLoadApplicationPolicies(ptr ptr long ptr)
+ @ stdcall SLOpen(ptr)
+ @ stdcall SLPersistApplicationPolicies(ptr ptr long)
+ @ stub SLPersistRTSPayloadOverride
+ @ stub SLReArm
+ @ stub SLRegisterEvent
+ @ stub SLRegisterPlugin
+-@ stub SLSetAuthenticationData
++@ stdcall SLSetAuthenticationData(ptr long ptr)
+ @ stub SLSetCurrentProductKey
+ @ stub SLSetGenuineInformation
+ @ stub SLUninstallLicense

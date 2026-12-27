@@ -9,6 +9,10 @@ x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.
 x86_64-w64-mingw32-gcc "$here/animation-smoke.c" -O2 -w -o "$w/animation.exe"
 x86_64-w64-mingw32-g++ "$here/color-font-smoke.cpp" -municode -static -O2 -w -o "$w/colorfont.exe" -ldwrite
 x86_64-w64-mingw32-gcc "$here/focus-event-smoke.c" -O2 -w -o "$w/focus.exe" -lole32 -loleaut32 -luuid
+x86_64-w64-mingw32-gcc "$here/../soda-registry-notify.c" -O2 -w -o "$w/notify.exe" -ladvapi32
+x86_64-w64-mingw32-gcc "$here/../soda-relative-security-descriptor-smoke.c" -O2 -w -o "$w/descriptor.exe" -ladvapi32
+x86_64-w64-mingw32-g++ "$here/../soda-d2d-combine-smoke.cpp" -static -O2 -w -o "$w/combine.exe" -ld2d1 -lole32 -luuid
+x86_64-w64-mingw32-gcc "$here/licensing-smoke.c" -O2 -w -o "$w/licensing.exe"
 unzip -q "$out/soda-office365-arm64.zip" -d "$w/unzipped"
 bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners"
 bash "$w/unzipped/soda-office365-arm64/install.sh" "$w/runners" | grep 'already installed'
@@ -18,6 +22,14 @@ export FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r
 timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
 bad=0
 check() { if grep -qFx "$2" "$3"; then echo "OK   $1"; else echo "FAIL $1"; bad=$((bad+1)); fi; }
+echo "== fixes from the official Soda"
+run() { { timeout "$1" "$r/bin/wine" "$w/$2.exe" || true; } | tr -d '\r' | tee "$w/$2.log"; }
+run 90 notify; check "address given to the registry stays valid" 'registry-notify:ok' "$w/notify.log"
+run 90 descriptor; check "security descriptors that Office's installer checks" "$(sed -n 's/ checks, .*/ checks, 0 failures/p' "$w/descriptor.log" | tail -1)" "$w/descriptor.log"
+run 180 combine; check "Direct2D joins two shapes" 'Direct2D geometry combination: 0 failures' "$w/combine.log"
+run 90 licensing; check "no license or grace period made up" 'status=none' "$w/licensing.log"; check "missing licensing functions return an error" 'policies=not supported' "$w/licensing.log"
+{ timeout 400 python3 "$here/../tests/test-server-shutdown-connect.py" "$r/bin/wine" || true; } | tee "$w/shutdown.log"
+check "opening while the previous server closes" 'server-shutdown-connect:pending:ok' "$w/shutdown.log"; check "opening just after the server accepted and closed" 'server-shutdown-connect:accepted:ok' "$w/shutdown.log"
 echo "== webservices"; { timeout 120 "$r/bin/wine" "$w/ws.exe" || true; } | tr -d '\r' | tee "$w/ws.log"
 check "empty optional string" 'empty=ok' "$w/ws.log"; check "WsReadChars stops at the end of the element" 'text=ok' "$w/ws.log"
 echo "== file dialog"; { timeout 300 "$r/bin/wine" "$w/dialog.exe" || true; } | tr -d '\r' | tee "$w/dialog.log"

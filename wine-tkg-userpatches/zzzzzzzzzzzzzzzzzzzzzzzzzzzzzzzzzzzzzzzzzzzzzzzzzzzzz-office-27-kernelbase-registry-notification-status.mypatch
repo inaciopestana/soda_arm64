@@ -1,0 +1,19 @@
+kernelbase: Keep the status of a registry notification valid after the function returns.
+
+From Soda 11.0-41 (bottlesdevs/wine #118). Office's App-V layer keeps the address and writes 16 bytes there when the
+key is closed. It was an address of a function that had already returned, so the write landed on the caller's stack. In
+AppVIsvSubsystems64.dll+0xC5574 it cleared a saved register, and Word crashed at some openings.
+
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -2752,8 +2752,9 @@
+                                         DWORD fdwNotifyFilter, HANDLE hEvent,
+                                         BOOL fAsync )
+ {
++    /* An asynchronous notification can write the status after this function returns. */
++    static IO_STATUS_BLOCK iosb;
+     NTSTATUS status;
+-    IO_STATUS_BLOCK iosb;
+ 
+     hkey = get_special_root_hkey( hkey );
+     if (!hkey) return ERROR_INVALID_HANDLE;
