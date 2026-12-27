@@ -8,11 +8,12 @@ It is `r7` plus fixes chosen from the official Soda 11.0-40 to 11.0-43 (thanks t
 | `winex11` | a window update waited for a thread that was waiting for it | freeze while opening |
 | `ntdll` | a new program connected to a server that was closing | Office not opening right after everything was closed |
 | `d2d1` | joining two shapes was not implemented | Excel closing with a formula that refers to other cells |
-| `win32u` | the hidden frame of maximized windows was drawn | dark strip around maximized windows |
+| `win32u` | the hidden frame of maximized windows was drawn | dark strip around maximized windows; the pointer hit a few pixels away |
+| `winex11` | a maximized window that a program restored came back as a normal one | opening a document while its program is minimized (found here, not in the official Soda) |
 | `dwrite` | non-breaking hyphen and incomplete font families | missing characters |
 | `winex11` | every program had the same window class | the taskbar tells programs apart |
 | `ntdll` | valid security descriptors were refused | the private registry of Office was created empty; only a new installation of Office gains from it |
 
 **Licensing:** the code that told Office its license was always in a grace period was removed, as in the official Soda. Office gets its license only from the Microsoft 365 account that signs in, as on Windows.
 
-Runner: `@NOME@`. Source: commit `@SHA@`, patches `*-office-27` to `*-office-36` in `wine-tkg-userpatches`. The runner installs beside the others and does not replace them.
+Runner: `@NOME@`. Source: commit `@SHA@`, patches `*-office-27` to `*-office-37` in `wine-tkg-userpatches`. The runner installs beside the others and does not replace them.

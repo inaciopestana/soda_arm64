@@ -1,0 +1,39 @@
+winex11: Bring a maximized window back from minimized as it was.
+
+When a program restores its own minimized window, the window is withdrawn and mapped again. The window manager then removes
+_NET_WM_STATE, and Wine only learned it after it had mapped the window: it came back as a normal window that covered the
+screen, and its normal size was lost. Office does this when a document is opened while its window is minimized.
+
+With win32u-maximized-frame, the hints also asked for a title bar while such a window was being minimized, because the rects
+are still those of the maximized window. It came back with a gap at the top.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 17791812..400d29df 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -648,8 +648,11 @@ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD st
+     const RECT *window = &data->rects.window, *visible = &data->rects.visible;
+ 
+     if (EqualRect( window, visible )) return 0;
+-    /* only the hidden frame of a maximized window is left out, it draws its own title bar */
+-    if ((style & WS_MAXIMIZE) && visible->top - window->top == visible->left - window->left) return 0;
++    /* Only the hidden frame of a maximized window is left out, it draws its own title bar. The rects are still those of
++     * the maximized window while it is being minimized or restored. With a title bar of the window manager, the top
++     * is higher than the left side. */
++    if (((style & WS_MAXIMIZE) || (style & WS_CAPTION) == WS_CAPTION) &&
++        visible->top - window->top == visible->left - window->left) return 0;
+     return get_mwm_decorations_for_style( style, ex_style );
+ }
+ 
+@@ -2471,6 +2474,11 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
+     data->current_state.activate = data->pending_state.activate;
+     data->reparenting = 0;
+ 
++    /* The window manager removes _NET_WM_STATE from a window that is withdrawn, and only tells it later. The property has to
++     * be there again before the window is mapped, or a maximized window comes back as a normal one with the wrong size. */
++    if (value == WithdrawnState && data->managed && !data->net_wm_state_serial)
++        data->pending_state.net_wm_state = data->current_state.net_wm_state = 0;
++
+     /* send any pending changes from the desired state */
+     window_request_desired_state( data );
+ 
