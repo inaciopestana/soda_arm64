@@ -1,14 +1,32 @@
-Complete Soda runner (Wine 11 + FEX, ARM64EC) with every fix needed to run **Microsoft 365 / Office 2108** (Word, Excel, PowerPoint) on Ubuntu ARM64.
+Complete Soda runner (Wine 11 + FEX, ARM64EC) with every fix needed to run **Office 365 (ARM64 hybrid, version 2108)**, that is Word, Excel and PowerPoint, on Ubuntu ARM64.
 
 The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon 8 Gen 2). This package puts them together in one build, checked by the automated tests of the `office-bundle` job.
 
-**Download `soda-office365-arm64.zip`**, unzip it and run `bash install.sh` (no arguments). It contains the runner `@NOME@`, the `windows.ui.dll` validated with Office 2108, all source patches and checksums. The `-symbols` file is only for debugging.
+**Download `soda-office365-arm64.zip`**, unzip it and run `bash install.sh` (no arguments). It contains the runner `@NOME@`, the `windows.ui.dll` validated with that version, all source patches and checksums. The `-symbols` file is only for debugging.
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## Fixes from the newer official Soda
+
+New since `soda-office365-r7`: what matters to Office in the official Soda 11.0-40 to 11.0-43, thanks to the [Bottles developers](https://github.com/bottlesdevs/wine), adapted where it met the patches of this fork. In use on the tablet since 31 December 2026.
+
+| Component | What was wrong | What it changes |
+|---|---|---|
+| `kernelbase` | a registry notification kept an address of a function that had already returned | by the code, this is the cause of Word crashing at some openings, in `AppVIsvSubsystems64.dll+0xC5574`; it is being followed on the tablet |
+| `winex11` | a window update waited for a thread that was waiting for it | a freeze while opening |
+| `ntdll` | a new program connected to a server that was closing | Office not opening right after everything was closed |
+| `d2d1` | joining two shapes was not implemented | in the official Soda, Excel closed with a formula that refers to other cells |
+| `win32u` | the hidden frame of maximized windows was drawn | a dark strip around maximized windows, and the pointer some pixels away from the place it showed |
+| `dwrite` | the non-breaking hyphen and incomplete font families | missing characters |
+| `winex11` | every program had the same window class | the taskbar tells programs apart |
+| `ntdll` | valid security descriptors were refused | the private registry of Office was created empty; only a new installation of Office gains from it |
+| `winex11` | a maximized window that a program restored came back as a normal one | opening a document while its program is minimized (found here, it is not in the official Soda) |
+
+**Licence.** Earlier releases carried code, inherited from the official Soda 39, that told Office that its licence was always in a grace period. It was removed, as the official Soda did. Office gets its licence only from the Microsoft 365 account that signs in, as on Windows.
+
 ## The slide show of PowerPoint on two monitors
 
-New since `soda-office365-r6`: the slides fill the external monitor, and the presenter view with the notes and the next slide stays on the main one. Choose **Automatic** (or the external monitor) in *Slide Show → Monitor*. Confirmed on the tablet with the second monitor of [this Termux:X11](https://github.com/inaciopestana/Office365_on_ARM64_Termux/blob/main/docs/02b-termux-x11-no-pinch.md#second-monitor). Before:
+Since `soda-office365-r7`: the slides fill the external monitor, and the presenter view with the notes and the next slide stays on the main one. Choose **Automatic** (or the external monitor) in *Slide Show → Monitor*. Confirmed on the tablet with the second monitor of [this Termux:X11](https://github.com/inaciopestana/Office365_on_ARM64_Termux/blob/main/docs/02b-termux-x11-no-pinch.md#second-monitor). Before:
 
 - opening the list *Monitor* froze PowerPoint for good;
 - the presenter view was created on one monitor and jumped to the one with the pointer;
@@ -16,15 +34,15 @@ New since `soda-office365-r6`: the slides fill the external monitor, and the pre
 
 ## The icons have their colors
 
-New since `soda-office365-r5`: about half of the colored icons of the ribbon and the menus were drawn in a single color, and the dotted lines of the border icons were only some loose dots. Office keeps these icons in color fonts that list them out of order, and Wine did not find 2,745 of the 5,520 in the main one. Now it finds all of them.
+Since `soda-office365-r6`: about half of the colored icons of the ribbon and the menus were drawn in a single color, and the dotted lines of the border icons were only some loose dots. Office keeps these icons in color fonts that list them out of order, and Wine did not find 2,745 of the 5,520 in the main one. Now it finds all of them.
 
 ## Excel moves like Word and PowerPoint
 
-New since `soda-office365-r4`: the ribbon and the File page of Excel now move like those of the other two. Wine always answered "off" when a program asked whether windows are animated (`SPI_GETANIMATION`), and Excel then turned all its own animations off. A change of tab in Excel now draws 39 frames instead of 4 or 5, the same as Word.
+Since `soda-office365-r5`: the ribbon and the File page of Excel now move like those of the other two. Wine always answered "off" when a program asked whether windows are animated (`SPI_GETANIMATION`), and Excel then turned all its own animations off. A change of tab in Excel now draws 39 frames instead of 4 or 5, the same as Word.
 
 ## Faster Office
 
-Measured on the tablet, Office 2108, before (`soda-office365-r3`) and after:
+Since `soda-office365-r4`. Measured on the tablet, before (`soda-office365-r3`) and after:
 
 | | Word | Excel | PowerPoint |
 |---|---|---|---|
@@ -43,11 +61,13 @@ What was slow (patches `*-office-15` to `*-office-21` and `fex-userpatches/`), w
 | `ntdll` | native calls between the DLLs of Office went through the x64 emulator: 138 ns instead of 2 |
 | FEX | from native to x64 code, the block cache was not used: 135 ns instead of 15 |
 
-To go back, use the release [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3), which stays available.
+To go back, the releases [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
 
 ## Fixes
 
-On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22` to `*-office-26`, plus the earlier ones in the same folder):
+On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22` to `*-office-37`, plus the earlier ones in the same folder):
+
+The ones of `r8` are in the first table above.
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|
