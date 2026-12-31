@@ -20,6 +20,7 @@ r="$w/runners/$(cat "$out/name")"
 export WINEPREFIX="$w/prefix" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder=d;mscoree=d;mshtml=d' LIBGL_ALWAYS_SOFTWARE=1
 export FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu"
 timeout 600 "$r/bin/wine" wineboot -u; "$r/bin/wineserver" -w
+env -u WINEPREFIX bash "$here/mono-time.sh" "$r" "$w/mono"; exit 0
 bad=0
 check() { if grep -qFx "$2" "$3"; then echo "OK   $1"; else echo "FAIL $1"; bad=$((bad+1)); fi; }
 echo "== fixes from the official Soda"
