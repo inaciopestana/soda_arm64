@@ -1,8 +1,11 @@
 /* Like Office: "Save As" with types of files, a menu and a check box of its own, and events. Then the older functions. The window is file-window.py. */
 #define COBJMACROS
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <initguid.h>
 #include <windows.h>
+#include <winternl.h>
 #include <shobjidl.h>
 #include <commdlg.h>
 static int types, folders, buttons, checks; static IFileDialogCustomize *custom;
@@ -29,11 +32,33 @@ static HRESULT STDMETHODCALLTYPE e_qi(IFileDialogEvents *i, REFIID r, void **o)
     if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IFileDialogEvents)) { *o = &events; return S_OK; }
     *o = NULL; return E_NOINTERFACE;
 }
+/* FILE_WINDOW_BLOCK=1: kernel32 can't open \??\unix\... any more, which is what happens inside Office */
+static NTSTATUS (NTAPI *real_open)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG);
+static NTSTATUS NTAPI my_open(HANDLE *h, ACCESS_MASK a, OBJECT_ATTRIBUTES *o, IO_STATUS_BLOCK *io, ULONG s, ULONG opt)
+{
+    if (o->ObjectName->Length > 16 && !memcmp(o->ObjectName->Buffer, L"\\??\\unix", 16)) return 0xC000000D;
+    return real_open(h, a, o, io, s, opt);
+}
+static void block(void)
+{
+    BYTE *m = (BYTE *)GetModuleHandleW(L"kernel32.dll");
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
+    IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(m + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
+    real_open = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenFile");
+    for (; d->Name; d++)
+    {
+        IMAGE_THUNK_DATA *t = (IMAGE_THUNK_DATA *)(m + d->FirstThunk), *o = (IMAGE_THUNK_DATA *)(m + d->OriginalFirstThunk);
+        for (; o->u1.AddressOfData; t++, o++)
+            if (!(o->u1.Ordinal & IMAGE_ORDINAL_FLAG64) && !strcmp((char *)((IMAGE_IMPORT_BY_NAME *)(m + o->u1.AddressOfData))->Name, "NtOpenFile"))
+            { DWORD old; VirtualProtect(t, 8, PAGE_READWRITE, &old); t->u1.Function = (ULONG_PTR)my_open; }
+    }
+}
 int main(int argc, char **argv)
 {
     COMDLG_FILTERSPEC spec[] = { { L"Word", L"*.docx" }, { L"PDF", L"*.pdf" } };
     IFileSaveDialog *d; IShellItem *item; WCHAR *path, name[MAX_PATH] = L"Doc1"; DWORD cookie; HRESULT hr; BOOL on = 0; UINT type = 0;
     OPENFILENAMEW o = { sizeof(o) };
+    if (getenv("FILE_WINDOW_BLOCK")) block();
     CoInitialize(NULL);
     if (argc > 1)
     {

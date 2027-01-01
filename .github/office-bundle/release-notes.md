@@ -6,9 +6,15 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## Open and save in the file window of Ubuntu
+
+New since `soda-office365-r8`: with `WINE_FILE_DIALOG` set to the path of a Unix program, *Open*, *Save As* and the choice of a folder are a window of that program, in the place of the one of Wine. The guide above brings one made with GTK, with the bookmarks of the file manager and the OneDrive folder: documents of Office are opened and saved straight in the cloud, with AutoSave and versions. Confirmed on the tablet on 1 January 2027, with files of the tablet and of OneDrive.
+
+Wine still does the rest: types of files, extensions, *Tools* and the other buttons that Office adds. Without the variable, or if the program is missing or fails, the window of Wine is shown as before. Patch `*-office-38`; the program is in [`office/source/file-dialog`](https://github.com/inaciopestana/Office365_on_ARM64_Termux/tree/main/office/source/file-dialog).
+
 ## Fixes from the newer official Soda
 
-New since `soda-office365-r7`: what matters to Office in the official Soda 11.0-40 to 11.0-43, thanks to the [Bottles developers](https://github.com/bottlesdevs/wine), adapted where it met the patches of this fork. In use on the tablet since 31 December 2026.
+Since `soda-office365-r8`: what matters to Office in the official Soda 11.0-40 to 11.0-43, thanks to the [Bottles developers](https://github.com/bottlesdevs/wine), adapted where it met the patches of this fork. In use on the tablet since 31 December 2026.
 
 | Component | What was wrong | What it changes |
 |---|---|---|
@@ -61,13 +67,13 @@ What was slow (patches `*-office-15` to `*-office-21` and `fex-userpatches/`), w
 | `ntdll` | native calls between the DLLs of Office went through the x64 emulator: 138 ns instead of 2 |
 | FEX | from native to x64 code, the block cache was not used: 135 ns instead of 15 |
 
-To go back, the releases [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
+To go back, the releases [`soda-office365-r8`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r8), [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
 
 ## Fixes
 
-On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22` to `*-office-37`, plus the earlier ones in the same folder):
+On top of Soda 39 for Office (patches `*-office-01` to `*-office-14` and `*-office-22` to `*-office-38`, plus the earlier ones in the same folder):
 
-The ones of `r8` are in the first table above.
+The ones of `r8` are in the table above.
 
 | Component | What was wrong in Wine | What the user saw |
 |---|---|---|

@@ -36,13 +36,18 @@ check "empty optional string" 'empty=ok' "$w/ws.log"; check "WsReadChars stops a
 echo "== file dialog"; { timeout 300 "$r/bin/wine" "$w/dialog.exe" || true; } | tr -d '\r' | tee "$w/dialog.log"
 check "file dialog in local and cloud folders" 'END failures=0' "$w/dialog.log"
 echo "== file dialogs in a window of the desktop"; C="$(readlink -f "$WINEPREFIX/drive_c")"; : > "$C/Doc2.txt"; chmod 755 "$here/file-window.py"; export FILE_WINDOW_LOG="$w/window.log"
-window() { { WINE_FILE_DIALOG="$here/file-window.py" FILE_WINDOW_SAY="$1" timeout 90 "$r/bin/wine" "$w/filewindow.exe" ${2:-} || true; } | tr -d '\r' | tee "$w/filewindow$2.log"; }
+window() { { WINE_FILE_DIALOG="$here/file-window.py" FILE_WINDOW_SAY="$1" timeout 90 "$r/bin/wine" "$w/filewindow.exe" $([ "${2:-}" != older ] || echo older) || true; } | tr -d '\r' | tee "$w/filewindow$2.log"; }
 window "type|1;selected|7|3;toggled|9|1;file|$C/New.pdf;accept|" ""; cat "$w/window.log"
 check "the file that was chosen there" 'path=C:\New.pdf type=2 checked=1' "$w/filewindow.log"
 if grep -q 'types=2 menu=73 check=91' "$w/filewindow.log"; then echo "OK   the events of it"; else echo "FAIL the events of it"; bad=$((bad+1)); fi
 check "the new extension is shown" 'name Doc1.pdf' "$w/window.log"
 window "file|$C/Doc2;accept|" older; check "older functions, with a question about replacing" 'older=1 C:\Doc2.txt' "$w/filewindowolder.log"; check "that question is asked there" 'ask Doc2.txt' "$w/window.log"
 rm -f "$C/Doc2.txt"
+U="$(mktemp -d)/My files"; mkdir -p "$U"
+D="path=Z:$(printf %s "$U/New.docx" | tr / '\\') type=1 checked=0"
+window "folder|$U|;file|$U/New.docx;accept|" local; check "a folder of Ubuntu" "$D" "$w/filewindowlocal.log"
+export FILE_WINDOW_BLOCK=1; window "folder|$U|;file|$U/New.docx;accept|" office; unset FILE_WINDOW_BLOCK
+check "a folder of Ubuntu, inside Office" "$D" "$w/filewindowoffice.log"
 echo "== window animation setting"
 for v in "" 0 "" 1 ""; do timeout 60 "$r/bin/wine" "$w/animation.exe" $v || true; done | tr -d '\r' | tee "$w/animation.log"
 if [ "$(tr '\n' ' ' < "$w/animation.log")" = "animation=1 animation=0 animation=0 animation=1 animation=1 " ]; then echo "OK   on by default, kept when changed"; else echo "FAIL window animation setting"; bad=$((bad+1)); fi
