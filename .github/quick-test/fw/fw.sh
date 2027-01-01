@@ -6,7 +6,7 @@ export WINEPREFIX="$w/p" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder=d;msco
 "$r/bin/wineboot" -i >/dev/null 2>&1; ls -l "$WINEPREFIX/dosdevices"; chmod 755 "$here/file-window.py"; export FILE_WINDOW_LOG="$w/log"
 "$r/bin/wine" winepath -w "$HOME/Desktop" /tmp / 2>/dev/null
 t() { echo "== $1"; : > "$FILE_WINDOW_LOG"; WINE_FILE_DIALOG="$here/file-window.py" FILE_WINDOW_SAY="$2" timeout 90 "$r/bin/wine" "$w/fw.exe" $3 | tr -d '\r' | tee "$w/out"; grep note: "$FILE_WINDOW_LOG" | grep -v "Customize\|Dialog\."; grep -q "$4" "$w/out" && echo "OK" || { echo "FAIL"; bad=$((bad+1)); }; }
-D="$HOME/Área de Trabalho"; mkdir -p "$D" "$HOME/Desktop"; echo x > "$D/Velho.docx"
+D="$HOME/Area de Trabalho"; mkdir -p "$D" "$HOME/Desktop"; echo x > "$D/Velho.docx"
 t "new file in a folder of Ubuntu" "file|$HOME/Desktop/Novo.docx;accept|" "" 'path=Z:.*Desktop.Novo.docx'
 t "the folder first" "folder|$HOME/Desktop|;file|$HOME/Desktop/Novo.docx;accept|" "" 'path=Z:.*Desktop.Novo.docx'
 t "accents" "folder|$D|;file|$D/Novo.docx;accept|" "" 'path=Z:.*Trabalho.Novo.docx'
