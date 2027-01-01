@@ -1,0 +1,1913 @@
+comdlg32: Let a program of the desktop show the file dialogs.
+
+With WINE_FILE_DIALOG set to the path of a Unix program, the "Open", "Save As" and folder dialogs are windows of that
+program, for example the file chooser of GTK, with the bookmarks and the look of the desktop. IFileOpenDialog and
+IFileSaveDialog keep doing everything else: types of files, extensions, events, results, the controls that an
+application adds (Office: the "Tools" menu, the list beside "Open", check boxes) and the places of shell namespace
+extensions, such as a folder in the cloud. GetOpenFileName() and GetSaveFileName() use it too, unless the application
+adds its own template, hook or help button.
+
+The program is started for each dialog and both talk over a socket, in lines; itemdlg.c and the program of
+https://github.com/inaciopestana/Office365_on_ARM64_Termux (office/source/file-dialog) describe them. If the variable
+is not set, or the program can't be used, can't show the folder or ends, the dialog of Wine is shown as before.
+
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index c298c080..376ee8bb 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -1,6 +1,7 @@
+ EXTRADEFS = -D_COMDLG32_
+ MODULE    = comdlg32.dll
+ IMPORTLIB = comdlg32
++UNIXLIB   = comdlg32.so
+ IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
+ DELAYIMPORTS = ole32 winspool
+ 
+@@ -19,4 +20,5 @@ SOURCES = \
+ 	pd32_landscape.svg \
+ 	pd32_nocollate.svg \
+ 	pd32_portrait.svg \
+-	printdlg.c
++	printdlg.c \
++	unixlib.c
+diff --git a/dlls/comdlg32/cdlg.h b/dlls/comdlg32/cdlg.h
+index 79c951d1..83b22960 100644
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -171,6 +171,8 @@ typedef struct {
+ /* Constructors */
+ HRESULT FileOpenDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
+ HRESULT FileSaveDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
++BOOL COMDLG32_HasNativeDialog(void);
++BOOL COMDLG32_ShowNativeDialog(IFileDialog *dialog, HWND parent, HRESULT *result);
+ 
+ /* Shared helper functions */
+ void COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent, LPWSTR lpstrFile, LPWSTR lpstrPathAndFile);
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 9d573759..83d748d8 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -527,6 +527,196 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
+     free(ofnW.lpstrFile);
+ }
+ 
++static WCHAR *get_result_path(IShellItemArray *items, DWORD index)
++{
++    WCHAR *path = NULL;
++    IShellItem *item;
++
++    if (FAILED(IShellItemArray_GetItemAt(items, index, &item))) return NULL;
++    if (FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) path = NULL;
++    IShellItem_Release(item);
++    return path;
++}
++
++/* Give the result to the caller, whose strings can be ANSI ones. list holds one path, or a folder and the names in it. */
++static BOOL store_native_result(FileOpenDlgInfos *info, const WCHAR *list, UINT len, BOOL multiple)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    const WCHAR *name = multiple ? list + lstrlenW(list) + 1 : PathFindFileNameW(list), *ext = PathFindExtensionW(name);
++    UINT size = info->unicode ? len : WideCharToMultiByte(CP_ACP, 0, list, len, NULL, 0, NULL, NULL);
++
++    if (ofn->lpstrFile && size - ((ofn->Flags & OFN_ALLOWMULTISELECT) ? 0 : 1) > ofn->nMaxFile)
++    {
++        /* return needed size in first two bytes of lpstrFile */
++        if (ofn->nMaxFile * (info->unicode ? sizeof(WCHAR) : 1) >= sizeof(WORD)) *(WORD *)ofn->lpstrFile = size;
++        COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++        return FALSE;
++    }
++    if (!(ofn->Flags & OFN_ALLOWMULTISELECT)) len--;    /* only one terminating zero */
++
++    if (info->unicode)
++    {
++        if (ofn->lpstrFile) memcpy(ofn->lpstrFile, list, len * sizeof(WCHAR));
++        ofn->nFileOffset = name - list;
++        ofn->nFileExtension = !multiple && *ext ? ext + 1 - list : 0;
++        if (ofn->lpstrFileTitle && !multiple) lstrcpynW(ofn->lpstrFileTitle, name, ofn->nMaxFileTitle);
++    }
++    else
++    {
++        OPENFILENAMEA *ofnA = (OPENFILENAMEA *)ofn;
++
++        if (ofnA->lpstrFile) WideCharToMultiByte(CP_ACP, 0, list, len, ofnA->lpstrFile, ofnA->nMaxFile, NULL, NULL);
++        ofnA->nFileOffset = WideCharToMultiByte(CP_ACP, 0, list, name - list, NULL, 0, NULL, NULL);
++        ofnA->nFileExtension = !multiple && *ext ? WideCharToMultiByte(CP_ACP, 0, list, ext + 1 - list, NULL, 0, NULL, NULL) : 0;
++        if (ofnA->lpstrFileTitle && !multiple)
++            WideCharToMultiByte(CP_ACP, 0, name, -1, ofnA->lpstrFileTitle, ofnA->nMaxFileTitle, NULL, NULL);
++    }
++
++    ofn->Flags &= ~(OFN_READONLY | OFN_EXTENSIONDIFFERENT);
++    if (info->defext && !multiple && lstrcmpiW(info->defext, *ext ? ext + 1 : ext)) ofn->Flags |= OFN_EXTENSIONDIFFERENT;
++    return TRUE;
++}
++
++/***********************************************************************
++ *      get_native_file_name
++ *
++ * Use a file dialog of the desktop, see itemdlg.c. Returns FALSE if the dialog of Wine has to be
++ * shown: there's no other one, or the application adds things to it that only this one can have.
++ */
++static BOOL get_native_file_name(FileOpenDlgInfos *info, BOOL save, BOOL *ret)
++{
++    static const DWORD options_mask = FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR | FOS_NOVALIDATE | FOS_ALLOWMULTISELECT |
++                                      FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_CREATEPROMPT | FOS_SHAREAWARE |
++                                      FOS_NOREADONLYRETURN | FOS_NOTESTFILECREATE | FOS_FORCESHOWHIDDEN;
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    WCHAR dir[MAX_PATH], *path, *list = NULL;
++    IShellItemArray *items = NULL;
++    IShellItem *item = NULL;
++    IFileDialog *dialog;
++    const WCHAR *filter;
++    DWORD i, count = 0;
++    UINT len, type;
++    HRESULT hr, hr_ole;
++    BOOL shown = FALSE;
++
++    if (ofn->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE | OFN_SHOWHELP)) return FALSE;
++    if (info->customfilter && *info->customfilter) return FALSE;
++    if (!COMDLG32_HasNativeDialog()) return FALSE;
++
++    hr_ole = OleInitialize(NULL);
++    hr = save ? FileSaveDialog_Constructor(NULL, &IID_IFileDialog, (void **)&dialog)
++              : FileOpenDialog_Constructor(NULL, &IID_IFileDialog, (void **)&dialog);
++    if (FAILED(hr))
++    {
++        if (SUCCEEDED(hr_ole)) OleUninitialize();
++        return FALSE;
++    }
++
++    IFileDialog_SetOptions(dialog, ofn->Flags & options_mask);
++    if (info->title && *info->title) IFileDialog_SetTitle(dialog, info->title);
++    if (info->defext) IFileDialog_SetDefaultExtension(dialog, info->defext);
++    if (info->filename && *info->filename) IFileDialog_SetFileName(dialog, info->filename);
++
++    for (filter = info->filter; filter && *filter; count++)
++    {
++        filter += lstrlenW(filter) + 1;
++        filter += lstrlenW(filter) + 1;
++    }
++    if (count)
++    {
++        COMDLG_FILTERSPEC *specs = calloc(count, sizeof(*specs));
++
++        for (i = 0, filter = info->filter; specs && i < count; i++)
++        {
++            specs[i].pszName = filter;
++            filter += lstrlenW(filter) + 1;
++            specs[i].pszSpec = filter;
++            filter += lstrlenW(filter) + 1;
++        }
++        if (specs) IFileDialog_SetFileTypes(dialog, count, specs);
++        IFileDialog_SetFileTypeIndex(dialog, ofn->nFilterIndex);
++        free(specs);
++    }
++
++    if (info->initdir && *info->initdir)
++        SHCreateItemFromParsingName(info->initdir, NULL, &IID_IShellItem, (void **)&item);
++    if (!item)
++    {
++        /* the folder that this application used last */
++        *dir = 0;
++        FILEDLG95_MRU_load_filename(dir);
++        if (*dir && PathRemoveFileSpecW(dir)) SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&item);
++    }
++    if (item)
++    {
++        IFileDialog_SetFolder(dialog, item);
++        IShellItem_Release(item);
++    }
++
++    *ret = FALSE;
++    if ((shown = COMDLG32_ShowNativeDialog(dialog, ofn->hwndOwner, &hr)) && hr == S_OK)
++    {
++        if (save)
++        {
++            if (SUCCEEDED(IFileDialog_GetResult(dialog, &item)))
++            {
++                SHCreateShellItemArrayFromShellItem(item, &IID_IShellItemArray, (void **)&items);
++                IShellItem_Release(item);
++            }
++        }
++        else
++        {
++            IFileOpenDialog *open_dialog;
++
++            if (SUCCEEDED(IFileDialog_QueryInterface(dialog, &IID_IFileOpenDialog, (void **)&open_dialog)))
++            {
++                IFileOpenDialog_GetResults(open_dialog, &items);
++                IFileOpenDialog_Release(open_dialog);
++            }
++        }
++        if (items && SUCCEEDED(IShellItemArray_GetCount(items, &count)) && count && (path = get_result_path(items, 0)))
++        {
++            len = lstrlenW(path) + 2;
++            lstrcpynW(dir, path, ARRAY_SIZE(dir));
++            PathRemoveFileSpecW(dir);
++            for (i = 1; i < count; i++) len += MAX_PATH;
++            if ((list = calloc(len + MAX_PATH, sizeof(WCHAR))))
++            {
++                lstrcpyW(list, path);
++                len = lstrlenW(path) + 2;
++                if (count > 1)
++                {
++                    lstrcpyW(list, dir);
++                    len = lstrlenW(dir) + 1;
++                    for (i = 0; i < count; i++)
++                    {
++                        WCHAR *file = get_result_path(items, i);
++
++                        if (!file) continue;
++                        lstrcpynW(list + len, PathFindFileNameW(file), MAX_PATH);
++                        len += lstrlenW(list + len) + 1;
++                        CoTaskMemFree(file);
++                    }
++                    len++;
++                }
++                *ret = store_native_result(info, list, len, count > 1);
++                free(list);
++            }
++            if (*ret)
++            {
++                if (SUCCEEDED(IFileDialog_GetFileTypeIndex(dialog, &type)) && type) ofn->nFilterIndex = type;
++                FILEDLG95_MRU_save_filename(path);
++                SetCurrentDirectoryW(dir);
++            }
++            CoTaskMemFree(path);
++        }
++        if (items) IShellItemArray_Release(items);
++    }
++    IFileDialog_Release(dialog);
++    if (SUCCEEDED(hr_ole)) OleUninitialize();
++    return shown;
++}
++
+ /***********************************************************************
+  *      GetFileDialog95
+  *
+@@ -548,11 +738,11 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
+     switch (dlg_type)
+     {
+     case OPEN_DIALOG:
+-        ret = GetFileName95(info);
++        if (!get_native_file_name(info, FALSE, &ret)) ret = GetFileName95(info);
+         break;
+     case SAVE_DIALOG:
+         info->DlgInfos.dwDlgProp |= FODPROP_SAVEDLG;
+-        ret = GetFileName95(info);
++        if (!get_native_file_name(info, TRUE, &ret)) ret = GetFileName95(info);
+         break;
+     default:
+         ret = FALSE;
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index 237a95a9..c7366b7b 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -31,6 +31,7 @@
+ #include "commdlg.h"
+ #include "cdlg.h"
+ #include "filedlgbrowser.h"
++#include "unixlib.h"
+ 
+ #include "wine/debug.h"
+ #include "wine/list.h"
+@@ -47,6 +48,10 @@ DEFINE_GUID(IID_IFileDialogCustomizeAlt, 0x8016B7B3, 0x3D49, 0x4504, 0xA0,0xAA,
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
+ 
++#ifndef STR_PARSE_PREFER_FOLDER_BROWSING
++#define STR_PARSE_PREFER_FOLDER_BROWSING L"Parse Prefer Folder Browsing"
++#endif
++
+ enum ITEMDLG_TYPE {
+     ITEMDLG_TYPE_OPEN,
+     ITEMDLG_TYPE_SAVE
+@@ -147,8 +152,23 @@ typedef struct FileDialogImpl {
+     GUID client_guid;
+ 
+     HANDLE user_actctx;
++
++    struct native_dialog *native;
++    BOOL keep_extension;        /* GetSaveFileName() only completes names without one */
+ } FileDialogImpl;
+ 
++/* Dialogs of the desktop, see below. */
++static BOOL native_ask(struct native_dialog *native, const char *command, const WCHAR *text);
++static void native_say(struct native_dialog *native, const char *command, const WCHAR *arg);
++static HWND native_get_owner(struct native_dialog *native);
++static BOOL native_is_missing(struct native_dialog *native, const WCHAR *name);
++
++/* The window that owns the messages of the dialog. */
++static HWND get_dialog_window(FileDialogImpl *This)
++{
++    return This->native ? native_get_owner(This->native) : This->dlg_hwnd;
++}
++
+ /**************************************************************************
+  * Event wrappers.
+  */
+@@ -296,9 +316,20 @@ static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
+             WCHAR buf[100];
+             int answer;
+ 
+-            LoadStringW(COMDLG32_hInstance, IDS_OVERWRITEFILE, buf, 100);
+-            answer = MessageBoxW(This->dlg_hwnd, buf, This->custom_title,
+-                       MB_YESNO | MB_ICONEXCLAMATION);
++            if (This->native)
++            {
++                WCHAR *name = NULL;
++
++                IShellItem_GetDisplayName(shellitem, SIGDN_PARENTRELATIVEPARSING, &name);
++                answer = native_ask(This->native, "ask", name ? PathFindFileNameW(name) : L"") ? IDYES : IDNO;
++                CoTaskMemFree(name);
++            }
++            else
++            {
++                LoadStringW(COMDLG32_hInstance, IDS_OVERWRITEFILE, buf, 100);
++                answer = MessageBoxW(This->dlg_hwnd, buf, This->custom_title,
++                           MB_YESNO | MB_ICONEXCLAMATION);
++            }
+             if (answer == IDNO || answer == IDCANCEL)
+             {
+                 hr = E_FAIL;
+@@ -479,6 +510,9 @@ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
+     if (str && wcspbrk(str, L"*?"))
+         set_current_filter(This, str);
+ 
++    if (This->native)
++        native_say(This->native, "name", str ? str : L"");
++
+     return SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename);
+ }
+ 
+@@ -599,6 +633,16 @@ static BOOL shell_item_exists(IShellItem* shellitem)
+     return result;
+ }
+ 
++static void show_open_message(FileDialogImpl *This, int caption, int id)
++{
++    WCHAR buf[MAX_PATH];
++
++    if(This->native && LoadStringW(COMDLG32_hInstance, id, buf, ARRAY_SIZE(buf)))
++        native_ask(This->native, "message", buf);
++    else
++        FILEDLG95_OnOpenMessage(get_dialog_window(This), caption, id);
++}
++
+ static HRESULT parse_url(FileDialogImpl *This, const WCHAR *url, LPITEMIDLIST *pidl)
+ {
+     BIND_OPTS opts = { sizeof(opts) };
+@@ -655,7 +699,7 @@ static HRESULT parse_folder_item(FileDialogImpl *This, IShellFolder *folder, con
+ 
+     if((buffer = StrDupW(name)))
+     {
+-        hr = IShellFolder_ParseDisplayName(folder, This->dlg_hwnd, bind_ctx, buffer, NULL, pidl, NULL);
++        hr = IShellFolder_ParseDisplayName(folder, get_dialog_window(This), bind_ctx, buffer, NULL, pidl, NULL);
+         if(SUCCEEDED(hr) && !*pidl)
+             hr = E_FAIL;
+         LocalFree(buffer);
+@@ -681,6 +725,7 @@ static LPITEMIDLIST find_displayed_item(FileDialogImpl *This, IShellFolder *fold
+     IFolderView *view;
+     int i, count;
+ 
++    if(!This->peb) return NULL;
+     if(FAILED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
+         return NULL;
+     if(FAILED(IFolderView_ItemCount(view, SVGIO_ALLVIEW, &count)))
+@@ -800,18 +845,18 @@ static int validate_url_folder_item(FileDialogImpl *This, LPCITEMIDLIST folder_p
+     {
+         if(!save && is_missing_item(hr))
+         {
+-            FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++            show_open_message(This, 0, IDS_FILENOTEXISTING);
+             goto done;
+         }
+ 
+         /* If the folder could not tell whether the item is there assume that it is, so that nothing
+          * is overwritten without asking. */
+-        *exists = !is_missing_item(hr);
++        *exists = !is_missing_item(hr) && !(This->native && native_is_missing(This->native, name));
+         hr = parse_folder_item(This, folder, name, STGM_CREATE, &child);
+         if(FAILED(hr))
+         {
+             WARN("Failed to create an item for %s: %#lx\n", debugstr_w(name), hr);
+-            FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_INVALID_FILENAME);
++            show_open_message(This, 0, IDS_INVALID_FILENAME);
+             goto done;
+         }
+     }
+@@ -915,7 +960,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+             else
+                 open_action = ONOPEN_BROWSE;
+ 
+-            open_action = FILEDLG95_ValidatePathAction(canon_filename, &psf_parent, This->dlg_hwnd,
++            open_action = FILEDLG95_ValidatePathAction(canon_filename, &psf_parent, get_dialog_window(This),
+                                                        This->options & ~FOS_FILEMUSTEXIST,
+                                                        (This->dlg_type == ITEMDLG_TYPE_SAVE),
+                                                        open_action);
+@@ -938,6 +983,9 @@ static HRESULT on_default_action(FileDialogImpl *This)
+                 newext = extbuf;
+             }
+ 
++            if(This->keep_extension && (!This->default_ext || *PathFindExtensionW(canon_filename)))
++                newext = NULL;
++
+             if(This->dlg_type == ITEMDLG_TYPE_SAVE && !(This->options & FOS_PICKFOLDERS))
+             {
+                 if(newext)
+@@ -958,13 +1006,13 @@ static HRESULT on_default_action(FileDialogImpl *This)
+ 
+                         if(!PathFileExistsW(canon_filename))
+                         {
+-                            FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++                            show_open_message(This, 0, IDS_FILENOTEXISTING);
+                             open_action = ONOPEN_BROWSE;
+                         }
+                     }
+                     else
+                     {
+-                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++                        show_open_message(This, 0, IDS_FILENOTEXISTING);
+                         open_action = ONOPEN_BROWSE;
+                     }
+                 }
+@@ -996,7 +1044,12 @@ static HRESULT on_default_action(FileDialogImpl *This)
+ 
+     case ONOPEN_BROWSE:
+         hr = S_OK;
+-        if(psf_parent)
++        if(This->native)
++        {
++            /* it only sends a folder when the application asked for one */
++            if(psf_parent) IShellFolder_Release(psf_parent);
++        }
++        else if(psf_parent)
+         {
+             hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
+             IShellFolder_Release(psf_parent);
+@@ -1035,7 +1088,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+                     WCHAR buf[64];
+                     LoadStringW(COMDLG32_hInstance, IDS_INVALID_FOLDERNAME, buf, ARRAY_SIZE(buf));
+ 
+-                    MessageBoxW(This->dlg_hwnd, buf, This->custom_title, MB_OK | MB_ICONEXCLAMATION);
++                    MessageBoxW(get_dialog_window(This), buf, This->custom_title, MB_OK | MB_ICONEXCLAMATION);
+ 
+                     IShellItemArray_Release(This->psia_results);
+                     This->psia_results = NULL;
+@@ -2557,51 +2610,54 @@ static LRESULT on_browse_forward(FileDialogImpl *This)
+     return FALSE;
+ }
+ 
+-static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
++static void change_file_type(FileDialogImpl *This, UINT index)
+ {
+-    if(HIWORD(wparam) == CBN_SELCHANGE)
+-    {
+-        LPWSTR filename = NULL;
+-        UINT prev_index = This->filetypeindex;
++    LPWSTR filename = NULL;
++    UINT prev_index = This->filetypeindex;
+ 
+-        This->filetypeindex = SendMessageW((HWND)lparam, CB_GETCURSEL, 0, 0);
+-        TRACE("File type selection changed to %d.\n", This->filetypeindex);
++    TRACE("File type selection changed to %d.\n", index);
+ 
+-        if(prev_index == This->filetypeindex)
+-            return FALSE;
++    if(prev_index == index || index >= This->filterspec_count)
++        return;
+ 
+-        set_current_filter(This, This->filterspecs[This->filetypeindex].pszSpec);
++    This->filetypeindex = index;
++    set_current_filter(This, This->filterspecs[This->filetypeindex].pszSpec);
+ 
+-        get_file_name(This, &filename);
++    get_file_name(This, &filename);
+ 
+-        if(filename && wcspbrk(filename, L"*?") != NULL && This->filterspecs[This->filetypeindex].pszSpec[0])
+-        {
+-            set_file_name(This, L"");
+-        }
+-        else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE)
+-        {
+-            WCHAR buf[MAX_PATH], extbuf[MAX_PATH], *ext;
++    if(filename && wcspbrk(filename, L"*?") != NULL && This->filterspecs[This->filetypeindex].pszSpec[0])
++    {
++        set_file_name(This, L"");
++    }
++    else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE)
++    {
++        WCHAR buf[MAX_PATH], extbuf[MAX_PATH], *ext;
+ 
+-            ext = get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
+-            if(ext)
+-            {
+-                lstrcpyW(buf, filename);
++        ext = get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
++        if(ext)
++        {
++            lstrcpyW(buf, filename);
+ 
+-                if(PathMatchSpecW(buf, This->filterspecs[prev_index].pszSpec))
+-                    PathRemoveExtensionW(buf);
++            if(PathMatchSpecW(buf, This->filterspecs[prev_index].pszSpec))
++                PathRemoveExtensionW(buf);
+ 
+-                lstrcatW(buf, ext);
+-                set_file_name(This, buf);
+-            }
++            lstrcatW(buf, ext);
++            set_file_name(This, buf);
+         }
++    }
+ 
+-        CoTaskMemFree(filename);
++    CoTaskMemFree(filename);
+ 
+-        /* The documentation claims that OnTypeChange is called only
+-         * when the dialog is opened, but this is obviously not the
+-         * case. */
+-        events_OnTypeChange(This);
+-    }
++    /* The documentation claims that OnTypeChange is called only
++     * when the dialog is opened, but this is obviously not the
++     * case. */
++    events_OnTypeChange(This);
++}
++
++static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
++{
++    if(HIWORD(wparam) == CBN_SELCHANGE)
++        change_file_type(This, SendMessageW((HWND)lparam, CB_GETCURSEL, 0, 0));
+ 
+     return FALSE;
+ }
+@@ -2670,17 +2726,1049 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
+     return FALSE;
+ }
+ 
++/**************************************************************************
++ * Dialogs of the desktop
++ *
++ * A Unix program (WINE_FILE_DIALOG) can show the window instead of Wine. This object keeps working as
++ * always: it tells the program what to show, including the controls that were added to it, and turns
++ * what happens there into the usual events and results. The lines that go through the connection are
++ * described in that program. If it can't be used, the dialog of Wine is shown.
++ */
++struct native_line
++{
++    struct list entry;
++    UINT count;
++    WCHAR *fields[1];           /* always one NULL after the last one */
++};
++
++struct native_dialog
++{
++    LONG ref;                   /* the dialog and the thread that reads */
++    int fd, pid;
++    HANDLE event;
++    CRITICAL_SECTION cs;
++    struct list lines;
++    BOOL gone;
++
++    HWND owner;
++    HWND window;                /* what IOleWindow::GetWindow() gives, never seen */
++    BOOL shown, ended;
++    HRESULT result;
++    char *controls;             /* what the program knows about them */
++    WCHAR *folder, *folder_name;
++    struct native_line **files; /* what was chosen: Unix path and, in the cloud, parsing name of its folder */
++    UINT file_count;
++};
++
++struct strbuf
++{
++    char *data;
++    size_t len, size;
++};
++
++static void strbuf_append(struct strbuf *buf, const char *data, size_t len)
++{
++    if(buf->len + len + 1 > buf->size)
++    {
++        size_t size = max(buf->size * 2, buf->len + len + 256);
++        char *new = realloc(buf->data, size);
++        if(!new) return;
++        buf->data = new;
++        buf->size = size;
++    }
++    memcpy(buf->data + buf->len, data, len);
++    buf->len += len;
++    buf->data[buf->len] = 0;
++}
++
++/* One more field of a line, or its beginning. */
++static void strbuf_field(struct strbuf *buf, const char *str)
++{
++    if(buf->len && buf->data[buf->len - 1] != '\n') strbuf_append(buf, "\t", 1);
++    for(; *str; str++)
++    {
++        switch(*str)
++        {
++        case '\\': strbuf_append(buf, "\\\\", 2); break;
++        case '\t': strbuf_append(buf, "\\t", 2); break;
++        case '\n': strbuf_append(buf, "\\n", 2); break;
++        case '\r': strbuf_append(buf, "\\r", 2); break;
++        default:   strbuf_append(buf, str, 1); break;
++        }
++    }
++}
++
++static void strbuf_fieldW(struct strbuf *buf, const WCHAR *str)
++{
++    int len = str ? WideCharToMultiByte(CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL) : 0;
++    char *utf8 = len ? malloc(len) : NULL;
++
++    if(utf8) WideCharToMultiByte(CP_UTF8, 0, str, -1, utf8, len, NULL, NULL);
++    strbuf_field(buf, utf8 ? utf8 : "");
++    free(utf8);
++}
++
++static void strbuf_number(struct strbuf *buf, ULONG_PTR value)
++{
++    char number[24];
++    sprintf(number, "%I64u", (ULONG64)value);
++    strbuf_field(buf, number);
++}
++
++static void strbuf_end(struct strbuf *buf)
++{
++    strbuf_append(buf, "\n", 1);
++}
++
++static void native_send(struct native_dialog *native, struct strbuf *buf)
++{
++    struct dialog_write_params params = { native->fd, buf->len, buf->data };
++
++    if(buf->len)
++    {
++        TRACE("%s\n", debugstr_an(buf->data, buf->len));
++        WINE_UNIX_CALL(unix_dialog_write, &params);
++    }
++    free(buf->data);
++    memset(buf, 0, sizeof(*buf));
++}
++
++static void native_say(struct native_dialog *native, const char *command, const WCHAR *arg)
++{
++    struct strbuf buf = { 0 };
++
++    strbuf_field(&buf, command);
++    if(arg) strbuf_fieldW(&buf, arg);
++    strbuf_end(&buf);
++    native_send(native, &buf);
++}
++
++static HWND native_get_owner(struct native_dialog *native)
++{
++    return native->owner;
++}
++
++static void native_release(struct native_dialog *native)
++{
++    struct dialog_close_params params = { native->fd };
++    struct native_line *line, *next;
++    UINT i;
++
++    if(InterlockedDecrement(&native->ref)) return;
++
++    WINE_UNIX_CALL(unix_dialog_close, &params);
++
++    LIST_FOR_EACH_ENTRY_SAFE(line, next, &native->lines, struct native_line, entry) free(line);
++    for(i = 0; i < native->file_count; i++) free(native->files[i]);
++    free(native->files);
++    free(native->controls);
++    free(native->folder);
++    free(native->folder_name);
++    CloseHandle(native->event);
++    DeleteCriticalSection(&native->cs);
++    free(native);
++}
++
++static struct native_line *native_parse_line(const char *text, int len)
++{
++    struct native_line *line;
++    WCHAR *in, *out;
++    UINT count = 1;
++    int i, lenW;
++
++    for(i = 0; i < len; i++) if(text[i] == '\t') count++;
++    lenW = MultiByteToWideChar(CP_UTF8, 0, text, len, NULL, 0);
++    if(!(line = calloc(1, offsetof(struct native_line, fields[count + 1]) + (lenW + 1) * sizeof(WCHAR)))) return NULL;
++
++    in = out = (WCHAR *)&line->fields[count + 1];
++    MultiByteToWideChar(CP_UTF8, 0, text, len, in, lenW);
++    line->fields[line->count++] = out;
++    for(; *in; in++)
++    {
++        if(*in == '\t')
++        {
++            *out++ = 0;
++            line->fields[line->count++] = out;
++        }
++        else if(*in == '\\' && in[1])
++        {
++            in++;
++            *out++ = *in == 't' ? '\t' : *in == 'n' ? '\n' : *in == 'r' ? '\r' : *in;
++        }
++        else *out++ = *in;
++    }
++    *out = 0;
++    return line;
++}
++
++static DWORD CALLBACK native_reader(void *arg)
++{
++    struct native_dialog *native = arg;
++    struct dialog_stop_params stop = { native->fd, native->pid };
++    char *buffer = NULL, *end;
++    UINT len = 0, size = 0;
++
++    SetThreadDescription(GetCurrentThread(), L"wine_comdlg32_native_dialog");
++    for(;;)
++    {
++        struct dialog_read_params params = { native->fd };
++        struct native_line *line;
++
++        if(size - len < 4096)
++        {
++            char *new = realloc(buffer, size + 16384);
++            if(!new) break;
++            buffer = new;
++            size += 16384;
++        }
++        params.buffer = buffer + len;
++        params.size = size - len;
++        if(WINE_UNIX_CALL(unix_dialog_read, &params) || !params.len) break;
++        len += params.len;
++
++        while((end = memchr(buffer, '\n', len)))
++        {
++            if((line = native_parse_line(buffer, end - buffer)))
++            {
++                EnterCriticalSection(&native->cs);
++                list_add_tail(&native->lines, &line->entry);
++                LeaveCriticalSection(&native->cs);
++            }
++            len -= end + 1 - buffer;
++            memmove(buffer, end + 1, len);
++            SetEvent(native->event);
++        }
++    }
++    free(buffer);
++
++    native->gone = TRUE;
++    SetEvent(native->event);
++    WINE_UNIX_CALL(unix_dialog_stop, &stop);
++    native_release(native);
++    return 0;
++}
++
++static struct native_dialog *native_start(void)
++{
++    struct dialog_start_params params;
++    struct dialog_close_params close;
++    struct dialog_stop_params stop;
++    struct native_dialog *native;
++    HANDLE thread;
++    NTSTATUS status;
++
++    if((status = __wine_init_unix_call()) || (status = WINE_UNIX_CALL(unix_dialog_start, &params)))
++    {
++        TRACE("No program for file dialogs: %#lx\n", status);
++        return NULL;
++    }
++
++    if((native = calloc(1, sizeof(*native))))
++    {
++        native->ref = 2;
++        native->fd = params.fd;
++        native->pid = params.pid;
++        native->event = CreateEventW(NULL, FALSE, FALSE, NULL);
++        InitializeCriticalSection(&native->cs);
++        list_init(&native->lines);
++        if((thread = CreateThread(NULL, 0, native_reader, native, 0, NULL)))
++        {
++            CloseHandle(thread);
++            return native;
++        }
++        CloseHandle(native->event);
++        DeleteCriticalSection(&native->cs);
++        free(native);
++    }
++    stop.fd = close.fd = params.fd;
++    stop.pid = params.pid;
++    WINE_UNIX_CALL(unix_dialog_stop, &stop);
++    WINE_UNIX_CALL(unix_dialog_close, &close);
++    return NULL;
++}
++
++static void native_stop(struct native_dialog *native)
++{
++    struct dialog_stop_params params = { native->fd, 0 };
++
++    native_say(native, "close", NULL);
++    if(!native->gone) WINE_UNIX_CALL(unix_dialog_stop, &params);
++    native_release(native);
++}
++
++/* The next line of the program, while the windows of this thread go on working. NULL when there won't be more. */
++static struct native_line *native_wait_line(struct native_dialog *native, BOOL even_if_ended)
++{
++    for(;;)
++    {
++        struct native_line *line = NULL;
++        struct list *head;
++        BOOL gone = native->gone;
++        MSG msg;
++
++        if(native->ended && !even_if_ended) return NULL;
++
++        EnterCriticalSection(&native->cs);
++        if((head = list_head(&native->lines)))
++        {
++            line = LIST_ENTRY(head, struct native_line, entry);
++            list_remove(&line->entry);
++        }
++        LeaveCriticalSection(&native->cs);
++        if(line)
++        {
++            TRACE("%s %s\n", debugstr_w(line->fields[0]), debugstr_w(line->fields[1]));
++            return line;
++        }
++        if(gone) return NULL;
++
++        if(MsgWaitForMultipleObjectsEx(1, &native->event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0)
++            continue;
++        while(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
++        {
++            if(msg.message == WM_QUIT)
++            {
++                PostQuitMessage(msg.wParam);
++                native->ended = TRUE;
++                native->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++                return NULL;
++            }
++            if(!CallMsgFilterW(&msg, MSGF_DIALOGBOX))
++            {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++    }
++}
++
++static void native_end(struct native_dialog *native, HRESULT hr)
++{
++    native->result = hr;
++    native->ended = TRUE;
++    SetEvent(native->event);
++}
++
++/* Applications look for the window of the dialog to close it, to place it or to follow what happens in it. */
++static INT_PTR CALLBACK native_dlgproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
++{
++    struct native_dialog *native = (struct native_dialog *)GetWindowLongPtrW(hwnd, DWLP_USER);
++
++    switch(message)
++    {
++    case WM_INITDIALOG:
++        SetWindowLongPtrW(hwnd, DWLP_USER, lparam);
++        return FALSE;
++    case WM_WINDOWPOSCHANGING:
++        ((WINDOWPOS *)lparam)->flags &= ~SWP_SHOWWINDOW;
++        return TRUE;
++    case WM_COMMAND:
++        if(native && LOWORD(wparam) == IDOK) native_say(native, "accept", NULL);
++        else if(native && LOWORD(wparam) == IDCANCEL) native_end(native, HRESULT_FROM_WIN32(ERROR_CANCELLED));
++        return TRUE;
++    case WM_CLOSE:
++    case WM_DESTROY:            /* with its owner */
++        if(native && !native->ended) native_end(native, HRESULT_FROM_WIN32(ERROR_CANCELLED));
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static HWND native_create_window(struct native_dialog *native, HWND owner)
++{
++    struct
++    {
++        DLGTEMPLATE template;
++        WORD menu, class, title;
++    } desc = { { WS_POPUP | WS_CAPTION | WS_SYSMENU } };
++
++    return CreateDialogIndirectParamW(COMDLG32_hInstance, &desc.template, owner, native_dlgproc, (LPARAM)native);
++}
++
++/* Ask or tell something in a window of the program. */
++static BOOL native_ask(struct native_dialog *native, const char *command, const WCHAR *text)
++{
++    struct native_line *line;
++    BOOL ret = FALSE;
++
++    native_say(native, command, text);
++    while((line = native_wait_line(native, TRUE)))
++    {
++        BOOL done = !wcscmp(line->fields[0], L"answer");
++        if(done) ret = line->fields[1] && !wcscmp(line->fields[1], L"1");
++        free(line);
++        if(done) break;
++    }
++    return ret;
++}
++
++static WCHAR *native_get_dos_name(const WCHAR *path)
++{
++    int len = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
++    char *unix_name = malloc(len);
++    WCHAR *ret = NULL;
++
++    if(unix_name)
++    {
++        WideCharToMultiByte(CP_UTF8, 0, path, -1, unix_name, len, NULL, NULL);
++        ret = wine_get_dos_file_name(unix_name);
++        free(unix_name);
++    }
++    return ret;
++}
++
++/* The place in the cloud that a parsing name leads to, without escapes. */
++static WCHAR *native_get_place(const WCHAR *url)
++{
++    WCHAR *ret = wcsdup(url), *end;
++
++    if(!ret) return NULL;
++    UrlUnescapeW(ret, NULL, NULL, URL_UNESCAPE_INPLACE | URL_UNESCAPE_AS_UTF8);
++    end = ret + wcslen(ret);
++    while(end > ret && end[-1] == '/') *--end = 0;
++    return ret;
++}
++
++static HRESULT native_create_cloud_folder(FileDialogImpl *This, const WCHAR *name, const WCHAR *place, IShellItem **item)
++{
++    WCHAR *url = NULL, *found = NULL;
++    IBindCtx *bind_ctx;
++    LPITEMIDLIST pidl;
++    HRESULT hr;
++
++    if(FAILED(hr = CreateBindCtx(0, &bind_ctx))) return hr;
++    /* an extension can't tell by the name that it is a folder */
++    IBindCtx_RegisterObjectParam(bind_ctx, (WCHAR *)STR_PARSE_PREFER_FOLDER_BROWSING, (IUnknown *)&This->IFileDialog2_iface);
++    hr = SHCreateItemFromParsingName(name, bind_ctx, &IID_IShellItem, (void **)item);
++    IBindCtx_Release(bind_ctx);
++
++    /* extensions don't agree on whether the names that they receive are escaped */
++    if(SUCCEEDED(hr))
++    {
++        if(SUCCEEDED(SHGetIDListFromObject((IUnknown *)*item, &pidl)))
++        {
++            url = get_url_from_pidl(pidl);
++            ILFree(pidl);
++        }
++        if(!url || !(found = native_get_place(url)) || wcsicmp(found, place))
++        {
++            TRACE("%s became %s\n", debugstr_w(name), debugstr_w(url));
++            IShellItem_Release(*item);
++            *item = NULL;
++            hr = E_FAIL;
++        }
++        free(found);
++        CoTaskMemFree(url);
++    }
++    else TRACE("%s: %#lx\n", debugstr_w(name), hr);
++    return hr;
++}
++
++/* A folder of the program: its place in the cloud, if this prefix has the extension that shows it, or else its path. */
++static HRESULT native_create_folder(FileDialogImpl *This, const WCHAR *path, const WCHAR *name, IShellItem **item)
++{
++    HRESULT hr = E_FAIL;
++    WCHAR *dos, *plain, *place;
++
++    if(*name && (plain = native_get_place(name)))
++    {
++        place = wcschr(plain, '\\') ? wcschr(plain, '\\') + 1 : plain;
++        hr = native_create_cloud_folder(This, name, place, item);
++        if(FAILED(hr) && wcscmp(plain, name)) hr = native_create_cloud_folder(This, plain, place, item);
++        free(plain);
++        if(SUCCEEDED(hr)) return hr;
++    }
++    if((dos = native_get_dos_name(path)))
++    {
++        hr = SHCreateItemFromParsingName(dos, NULL, &IID_IShellItem, (void **)item);
++        if(FAILED(hr)) WARN("No item for %s: %#lx\n", debugstr_w(dos), hr);
++        HeapFree(GetProcessHeap(), 0, dos);
++    }
++    return hr;
++}
++
++/* Is it certain that the folder that is shown does not have this name? */
++static BOOL native_is_missing(struct native_dialog *native, const WCHAR *name)
++{
++    WCHAR *path, *dos = NULL;
++    size_t len;
++    BOOL ret = FALSE;
++
++    if(!native->folder || !*native->folder) return FALSE;
++    len = wcslen(native->folder) + wcslen(name) + 2;
++    if(!(path = malloc(len * sizeof(WCHAR)))) return FALSE;
++    swprintf(path, len, L"%s/%s", native->folder, name);
++    if((dos = native_get_dos_name(path)))
++        ret = GetFileAttributesW(dos) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
++    HeapFree(GetProcessHeap(), 0, dos);
++    free(path);
++    return ret;
++}
++
++static BOOL native_enter_folder(FileDialogImpl *This, IShellItem *item, const WCHAR *path, const WCHAR *name)
++{
++    struct native_dialog *native = This->native;
++
++    if(events_OnFolderChanging(This, item) != S_OK) return FALSE;
++
++    IShellItem_AddRef(item);
++    if(This->psi_folder) IShellItem_Release(This->psi_folder);
++    This->psi_folder = item;
++    free(native->folder);
++    free(native->folder_name);
++    native->folder = wcsdup(path);
++    native->folder_name = wcsdup(name);
++    events_OnFolderChange(This);
++    return TRUE;
++}
++
++static BOOL native_change_folder(FileDialogImpl *This, const WCHAR *path, const WCHAR *name)
++{
++    IShellItem *item;
++    BOOL ret;
++
++    /* some applications only want what can be opened as a file */
++    if(This->keep_extension || (This->options & FOS_FORCEFILESYSTEM)) name = L"";
++
++    /* "*" is a place in the cloud that the application gave */
++    if(This->native->folder && !wcscmp(This->native->folder, path) &&
++       (!wcscmp(This->native->folder_name, name) || (*name && !wcscmp(This->native->folder_name, L"*")))) return TRUE;
++    if(FAILED(native_create_folder(This, path, name, &item))) return FALSE;
++    ret = native_enter_folder(This, item, path, name);
++    IShellItem_Release(item);
++    return ret;
++}
++
++/**************************************************************************
++ * The controls that the application added
++ */
++static void native_describe_item(struct strbuf *buf, DWORD id, CDCONTROLSTATEF state, const WCHAR *label)
++{
++    strbuf_field(buf, "item");
++    strbuf_number(buf, id);
++    strbuf_number(buf, state);
++    strbuf_fieldW(buf, label);
++    strbuf_end(buf);
++}
++
++static void native_describe_control(struct strbuf *buf, customctrl *ctrl)
++{
++    static const char * const types[] =
++    {
++        [IDLG_CCTRL_MENU] = "menu",
++        [IDLG_CCTRL_PUSHBUTTON] = "button",
++        [IDLG_CCTRL_COMBOBOX] = "combo",
++        [IDLG_CCTRL_RADIOBUTTONLIST] = "radio",
++        [IDLG_CCTRL_CHECKBUTTON] = "check",
++        [IDLG_CCTRL_EDITBOX] = "edit",
++        [IDLG_CCTRL_SEPARATOR] = "separator",
++        [IDLG_CCTRL_TEXT] = "text",
++        [IDLG_CCTRL_OPENDROPDOWN] = "dropdown",
++        [IDLG_CCTRL_VISUALGROUP] = "group",
++    };
++    WCHAR text[1024];
++    customctrl *sub_ctrl;
++    cctrl_item *item;
++    LRESULT index;
++
++    text[0] = 0;
++    if(ctrl->type == IDLG_CCTRL_MENU)
++    {
++        if(SendMessageW(ctrl->hwnd, TB_GETBUTTONTEXTW, 1, 0) < ARRAY_SIZE(text))
++            SendMessageW(ctrl->hwnd, TB_GETBUTTONTEXTW, 1, (LPARAM)text);
++    }
++    else if(ctrl->hwnd)
++        SendMessageW(ctrl->hwnd, WM_GETTEXT, ARRAY_SIZE(text), (LPARAM)text);
++
++    strbuf_field(buf, "control");
++    strbuf_number(buf, ctrl->id);
++    strbuf_field(buf, types[ctrl->type]);
++    strbuf_number(buf, ctrl->cdcstate);
++    strbuf_fieldW(buf, ctrl->type == IDLG_CCTRL_EDITBOX || ctrl->type == IDLG_CCTRL_COMBOBOX ? L"" : text);
++    switch(ctrl->type)
++    {
++    case IDLG_CCTRL_EDITBOX:
++        strbuf_fieldW(buf, text);
++        break;
++    case IDLG_CCTRL_CHECKBUTTON:
++        strbuf_field(buf, SendMessageW(ctrl->hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0");
++        break;
++    case IDLG_CCTRL_COMBOBOX:
++        index = SendMessageW(ctrl->hwnd, CB_GETCURSEL, 0, 0);
++        if(index != CB_ERR) strbuf_number(buf, (DWORD)SendMessageW(ctrl->hwnd, CB_GETITEMDATA, index, 0));
++        break;
++    case IDLG_CCTRL_RADIOBUTTONLIST:
++        LIST_FOR_EACH_ENTRY(item, &ctrl->sub_items, cctrl_item, entry)
++            if(SendMessageW(item->hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED) strbuf_number(buf, item->id);
++        break;
++    default:
++        break;
++    }
++    strbuf_end(buf);
++
++    LIST_FOR_EACH_ENTRY(item, &ctrl->sub_items, cctrl_item, entry)
++        native_describe_item(buf, item->id, item->cdcstate, item->label);
++    LIST_FOR_EACH_ENTRY(sub_ctrl, &ctrl->sub_cctrls, customctrl, sub_cctrls_entry)
++        native_describe_control(buf, sub_ctrl);
++    if(ctrl->type == IDLG_CCTRL_VISUALGROUP)
++    {
++        strbuf_field(buf, "endgroup");
++        strbuf_end(buf);
++    }
++}
++
++static char *native_describe_controls(FileDialogImpl *This)
++{
++    struct strbuf buf = { 0 };
++    customctrl *ctrl;
++
++    strbuf_field(&buf, "controls");
++    strbuf_end(&buf);
++    if(This->custom_title)
++    {
++        strbuf_field(&buf, "title");
++        strbuf_fieldW(&buf, This->custom_title);
++        strbuf_end(&buf);
++    }
++    if(This->custom_okbutton)
++    {
++        strbuf_field(&buf, "accept");
++        strbuf_fieldW(&buf, This->custom_okbutton);
++        strbuf_end(&buf);
++    }
++    if(This->custom_cancelbutton)
++    {
++        strbuf_field(&buf, "cancel");
++        strbuf_fieldW(&buf, This->custom_cancelbutton);
++        strbuf_end(&buf);
++    }
++    if(This->hmenu_opendropdown) native_describe_control(&buf, &This->cctrl_opendropdown);
++    LIST_FOR_EACH_ENTRY(ctrl, &This->cctrls, customctrl, entry)
++        native_describe_control(&buf, ctrl);
++    strbuf_field(&buf, "end");
++    strbuf_end(&buf);
++    return buf.data;
++}
++
++/* The program shows every change that the application makes, but doesn't have to be told about its own ones. */
++static void native_update_controls(FileDialogImpl *This, BOOL send)
++{
++    struct native_dialog *native = This->native;
++    char *controls = native_describe_controls(This);
++    struct strbuf buf = { 0 };
++
++    if(!controls) return;
++    if(send && (!native->controls || strcmp(controls, native->controls)))
++    {
++        strbuf_append(&buf, controls, strlen(controls));
++        native_send(native, &buf);
++    }
++    free(native->controls);
++    native->controls = controls;
++}
++
++/**************************************************************************
++ * What happens in the program
++ */
++static BOOL set_selected_combobox_item(HWND hwnd, DWORD id)
++{
++    UINT i, count = SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
++
++    for(i = 0; i < count; i++)
++        if((DWORD)SendMessageW(hwnd, CB_GETITEMDATA, i, 0) == id)
++            return SendMessageW(hwnd, CB_SETCURSEL, i, 0) != CB_ERR;
++    return FALSE;
++}
++
++static void native_on_control(FileDialogImpl *This, struct native_line *line)
++{
++    const WCHAR *what = line->fields[0], *value = line->count > 2 ? line->fields[2] : L"";
++    DWORD id = line->fields[1] ? wcstoul(line->fields[1], NULL, 10) : 0;
++    customctrl *ctrl = get_cctrl(This, id);
++    cctrl_item *item;
++
++    if(!ctrl) return;
++    if(!wcscmp(what, L"clicked"))
++        cctrl_event_OnButtonClicked(This, id);
++    else if(!wcscmp(what, L"activating"))
++        cctrl_event_OnControlActivating(This, id);
++    else if(!wcscmp(what, L"text"))
++    {
++        SetWindowTextW(ctrl->hwnd, value);
++        native_update_controls(This, FALSE);
++    }
++    else if(!wcscmp(what, L"toggled"))
++    {
++        BOOL checked = !wcscmp(value, L"1");
++        SendMessageW(ctrl->hwnd, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
++        native_update_controls(This, FALSE);
++        cctrl_event_OnCheckButtonToggled(This, id, checked);
++    }
++    else if(!wcscmp(what, L"selected"))
++    {
++        DWORD item_id = wcstoul(value, NULL, 10);
++
++        if(!(item = get_item(ctrl, item_id, 0, NULL))) return;
++        if(ctrl->type == IDLG_CCTRL_COMBOBOX) set_selected_combobox_item(ctrl->hwnd, item_id);
++        else if(ctrl->type == IDLG_CCTRL_RADIOBUTTONLIST) radiobuttonlist_set_selected_item(This, ctrl, item);
++        native_update_controls(This, FALSE);
++        cctrl_event_OnItemSelected(This, id, item_id);
++    }
++}
++
++static void native_store_file_name(FileDialogImpl *This, const WCHAR *name)
++{
++    LocalFree(This->set_filename);
++    This->set_filename = StrDupW(name);
++}
++
++static void native_on_selection(FileDialogImpl *This, struct native_line *line)
++{
++    LPITEMIDLIST *pidls;
++    WCHAR *names, *dos;
++    UINT i, count = 0;
++    size_t len = 1;
++
++    if(This->psia_selection) IShellItemArray_Release(This->psia_selection);
++    This->psia_selection = NULL;
++
++    for(i = 1; i < line->count; i++) len += wcslen(line->fields[i]) + 3;
++    pidls = calloc(line->count, sizeof(*pidls));
++    names = calloc(len, sizeof(WCHAR));
++    if(pidls && names)
++    {
++        for(i = 1; i < line->count; i++)
++        {
++            const WCHAR *name = wcsrchr(line->fields[i], '/');
++
++            if(!name || !(dos = native_get_dos_name(line->fields[i]))) continue;
++            if(SUCCEEDED(SHParseDisplayName(dos, NULL, &pidls[count], 0, NULL))) count++;
++            HeapFree(GetProcessHeap(), 0, dos);
++            if(line->count == 2) wcscpy(names, name + 1);
++            else
++            {
++                if(*names) wcscat(names, L" ");
++                wcscat(names, L"\"");
++                wcscat(names, name + 1);
++                wcscat(names, L"\"");
++            }
++        }
++        if(count) SHCreateShellItemArrayFromIDLists(count, (PCIDLIST_ABSOLUTE_ARRAY)pidls, &This->psia_selection);
++        for(i = 0; i < count; i++) ILFree(pidls[i]);
++        if(count) native_store_file_name(This, names);
++    }
++    free(pidls);
++    free(names);
++    events_OnSelectionChange(This);
++}
++
++/* The button that opens or saves. Success closes the dialog. */
++static HRESULT native_on_accept(FileDialogImpl *This, const WCHAR *item)
++{
++    struct native_dialog *native = This->native;
++    WCHAR *folder = NULL, *names = NULL, *dos, *p;
++    size_t len = 1;
++    UINT i;
++    HRESULT hr = E_FAIL;
++
++    if(!native->file_count || !(folder = wcsdup(native->files[0]->fields[1])) || !(p = wcsrchr(folder, '/'))) goto done;
++    p[p == folder] = 0;         /* the root stays "/" */
++    if(!native_change_folder(This, folder, native->files[0]->count > 2 ? native->files[0]->fields[2] : L"")) goto done;
++
++    for(i = 0; i < native->file_count; i++) len += wcslen(native->files[i]->fields[1]) + MAX_PATH;
++    if(!(names = calloc(len, sizeof(WCHAR)))) goto done;
++    for(i = 0; i < native->file_count; i++)
++    {
++        const WCHAR *path = native->files[i]->fields[1], *name = wcsrchr(path, '/');
++
++        if(!name) goto done;
++        if(native->file_count > 1) wcscat(names, i ? L" \"" : L"\"");
++        /* the folder that is shown and the one of the file can be different, for example in a search */
++        if((This->options & FOS_PICKFOLDERS) || !name[1] || wcsncmp(path, folder, name - path) ||
++           (folder[name - path] && name != path))
++        {
++            if(!(dos = native_get_dos_name(path))) goto done;
++            wcsncat(names, dos, len - wcslen(names) - 1);
++            HeapFree(GetProcessHeap(), 0, dos);
++        }
++        else wcscat(names, name + 1);
++        if(native->file_count > 1) wcscat(names, L"\"");
++    }
++    native_store_file_name(This, names);
++
++    if(*item)
++    {
++        This->opendropdown_has_selection = TRUE;
++        This->opendropdown_selection = wcstoul(item, NULL, 10);
++    }
++    hr = on_default_action(This);
++    if(FAILED(hr)) This->opendropdown_has_selection = FALSE;
++
++done:
++    for(i = 0; i < native->file_count; i++) free(native->files[i]);
++    native->file_count = 0;
++    free(folder);
++    free(names);
++    return hr;
++}
++
++static void native_on_line(FileDialogImpl *This, struct native_line *line)
++{
++    struct native_dialog *native = This->native;
++    const WCHAR *what = line->fields[0], *arg = line->fields[1] ? line->fields[1] : L"";
++    struct native_line **files;
++
++    if(!wcscmp(what, L"name"))
++        native_store_file_name(This, arg);
++    else if(!wcscmp(what, L"file"))
++    {
++        if(*arg == '/' && (files = realloc(native->files, (native->file_count + 1) * sizeof(*files))))
++        {
++            native->files = files;
++            files[native->file_count++] = line;
++            return;             /* kept */
++        }
++    }
++    else if(!wcscmp(what, L"accept"))
++    {
++        if(SUCCEEDED(native_on_accept(This, arg)))
++        {
++            if(!native->ended) native->result = S_OK;
++            native->ended = TRUE;
++        }
++        else
++        {
++            native_update_controls(This, TRUE);
++            native_say(native, "reject", NULL);
++        }
++    }
++    else if(!wcscmp(what, L"cancel"))
++    {
++        native->ended = TRUE;
++        native->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    }
++    else
++    {
++        if(!wcscmp(what, L"type"))
++            change_file_type(This, wcstoul(arg, NULL, 10));
++        else if(!wcscmp(what, L"folder"))
++            native_change_folder(This, arg, line->count > 2 ? line->fields[2] : L"");
++        else if(!wcscmp(what, L"selection"))
++            native_on_selection(This, line);
++        else
++            native_on_control(This, line);
++        native_update_controls(This, TRUE);
++        native_say(native, "done", NULL);
++    }
++    free(line);
++}
++
++/* The folder where the dialog begins, and the name when it was given with a folder. */
++static IShellItem *native_get_first_folder(FileDialogImpl *This)
++{
++    IShellItem *item = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
++    WCHAR *path, *name;
++
++    if(This->set_filename && !PathIsRelativeW(This->set_filename) && !PathIsURLW(This->set_filename) &&
++       (path = wcsdup(This->set_filename)))
++    {
++        IShellItem *parent;
++
++        name = wcsdup(PathFindFileNameW(path));
++        PathRemoveFileSpecW(path);
++        if(name && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&parent)))
++        {
++            native_store_file_name(This, name);
++            free(name);
++            free(path);
++            return parent;
++        }
++        free(name);
++        free(path);
++    }
++    if(item) IShellItem_AddRef(item);
++    else if(FAILED(SHGetKnownFolderItem(&FOLDERID_Documents, 0, NULL, &IID_IShellItem, (void **)&item))) item = NULL;
++    return item;
++}
++
++/* Show the dialog with the program. FALSE if it's not possible. */
++static BOOL native_show(FileDialogImpl *This, HWND parent, HRESULT *result)
++{
++    struct native_dialog *native;
++    struct native_line *line;
++    struct strbuf buf = { 0 };
++    IShellItem *folder;
++    LPITEMIDLIST pidl;
++    WCHAR *path = NULL, *url = NULL;
++    char *unix_path = NULL;
++    BOOL cloud;
++    HWND owner = parent ? GetAncestor(parent, GA_ROOT) : NULL;
++    BOOL enabled, ready = FALSE, ended;
++    UINT i;
++
++    if(!(native = native_start())) return FALSE;
++    folder = native_get_first_folder(This);
++
++    /* first of all, can the program show this folder? */
++    strbuf_field(&buf, "mode");
++    strbuf_field(&buf, This->options & FOS_PICKFOLDERS ? "folder" : This->dlg_type == ITEMDLG_TYPE_SAVE ? "save" : "open");
++    strbuf_end(&buf);
++    if(owner)
++    {
++        strbuf_field(&buf, "parent");
++        strbuf_number(&buf, (ULONG_PTR)GetPropW(owner, L"__wine_x11_whole_window"));
++        strbuf_end(&buf);
++    }
++    if(folder && SUCCEEDED(SHGetIDListFromObject((IUnknown *)folder, &pidl)))
++    {
++        /* first, because the extension can give it as a path too */
++        url = get_url_from_pidl(pidl);
++        ILFree(pidl);
++    }
++    if(folder && !url && SUCCEEDED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &path)))
++    {
++        unix_path = wine_get_unix_file_name(path);
++        CoTaskMemFree(path);
++    }
++    strbuf_field(&buf, "folder");
++    strbuf_field(&buf, unix_path ? unix_path : "");
++    strbuf_fieldW(&buf, url);
++    strbuf_end(&buf);
++    native_send(native, &buf);
++    HeapFree(GetProcessHeap(), 0, unix_path);
++    cloud = url != NULL;
++    CoTaskMemFree(url);
++
++    if((line = native_wait_line(native, FALSE))) ready = !wcscmp(line->fields[0], L"ready");
++    if(!ready)
++    {
++        free(line);
++        TRACE("Not available for this dialog.\n");
++        if(folder) IShellItem_Release(folder);
++        native_stop(native);
++        return FALSE;
++    }
++
++    native->owner = parent;
++    native->window = native_create_window(native, parent);
++    native->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    This->native = native;
++    if((enabled = owner && IsWindowEnabled(owner)))
++    {
++        SendMessageW(owner, WM_CANCELMODE, 0, 0);
++        EnableWindow(owner, FALSE);
++    }
++
++    /* the program shows another folder if it didn't find this one */
++    if(folder && line->count > 2 && !wcscmp(line->fields[2], L"same"))
++        native_enter_folder(This, folder, line->fields[1], cloud ? L"*" : L"");
++    else if(line->count > 1)
++        native_change_folder(This, line->fields[1], L"");
++    if(folder) IShellItem_Release(folder);
++    free(line);
++    if(This->filterspec_count)
++        events_OnTypeChange(This);
++
++    if(This->options & FOS_ALLOWMULTISELECT)
++    {
++        strbuf_field(&buf, "multiple");
++        strbuf_end(&buf);
++    }
++    if(This->options & FOS_FORCESHOWHIDDEN)
++    {
++        strbuf_field(&buf, "hidden");
++        strbuf_end(&buf);
++    }
++    for(i = 0; i < This->filterspec_count; i++)
++    {
++        strbuf_field(&buf, "filter");
++        strbuf_fieldW(&buf, This->filterspecs[i].pszName);
++        strbuf_fieldW(&buf, This->filterspecs[i].pszSpec);
++        strbuf_end(&buf);
++    }
++    strbuf_field(&buf, "type");
++    strbuf_number(&buf, This->filetypeindex);
++    strbuf_end(&buf);
++    if(This->default_ext)
++    {
++        strbuf_field(&buf, "ext");
++        strbuf_fieldW(&buf, This->default_ext);
++        strbuf_end(&buf);
++    }
++    if(This->set_filename)
++    {
++        strbuf_field(&buf, "name");
++        strbuf_fieldW(&buf, This->set_filename);
++        strbuf_end(&buf);
++    }
++    native_send(native, &buf);
++    native_update_controls(This, TRUE);
++    native->shown = TRUE;
++    native_say(native, "show", NULL);
++
++    while((line = native_wait_line(native, FALSE)))
++    {
++        native_on_line(This, line);
++        /* another dialog of the application, opened by an event, enables its owner at the end */
++        if(enabled && !native->ended && IsWindowEnabled(owner)) EnableWindow(owner, FALSE);
++    }
++
++    *result = native->result;
++    ended = native->ended;
++    if(enabled) EnableWindow(owner, TRUE);
++    This->native = NULL;
++    if(native->window)
++    {
++        SetWindowLongPtrW(native->window, DWLP_USER, 0);
++        DestroyWindow(native->window);
++    }
++    native_stop(native);
++    if(!ended)
++    {
++        WARN("The program ended without an answer.\n");
++        return FALSE;
++    }
++    if(enabled) SetForegroundWindow(owner);
++    return TRUE;
++}
++
++BOOL COMDLG32_HasNativeDialog(void)
++{
++    return !__wine_init_unix_call() && !WINE_UNIX_CALL(unix_dialog_available, NULL);
++}
++
++/* The same for GetOpenFileName() and GetSaveFileName(). */
++BOOL COMDLG32_ShowNativeDialog(IFileDialog *dialog, HWND parent, HRESULT *result)
++{
++    FileDialogImpl *This = CONTAINING_RECORD((IFileDialog2 *)dialog, FileDialogImpl, IFileDialog2_iface);
++
++    This->keep_extension = TRUE;
++    return native_show(This, parent, result);
++}
++
+ static HRESULT create_dialog(FileDialogImpl *This, HWND parent)
+ {
+     ULONG_PTR ctx_cookie = 0;
++    HRESULT hr;
+     INT_PTR res;
+ 
+-    if (This->dlg_hwnd)
++    if (This->dlg_hwnd || This->native)
+         return E_UNEXPECTED;
+ 
+     if (!GetCurrentActCtx(&This->user_actctx))
+         This->user_actctx = INVALID_HANDLE_VALUE;
+ 
++    if (native_show(This, parent, &hr))
++    {
++        if (This->user_actctx != INVALID_HANDLE_VALUE)
++        {
++            ReleaseActCtx(This->user_actctx);
++            This->user_actctx = INVALID_HANDLE_VALUE;
++        }
++        TRACE("Returning 0x%08lx\n", hr);
++        return hr;
++    }
++
+     if (COMDLG32_hActCtx != INVALID_HANDLE_VALUE)
+         ActivateActCtx(COMDLG32_hActCtx, &ctx_cookie);
+ 
+@@ -3194,6 +4282,8 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
+ 
+     if(This->dlg_hwnd)
+         EndDialog(This->dlg_hwnd, hr);
++    else if(This->native)
++        native_end(This->native, hr);
+ 
+     return S_OK;
+ }
+@@ -4167,7 +5257,7 @@ static HRESULT WINAPI IOleWindow_fnGetWindow(IOleWindow *iface, HWND *phwnd)
+ {
+     FileDialogImpl *This = impl_from_IOleWindow(iface);
+     TRACE("%p (%p)\n", This, phwnd);
+-    *phwnd = This->dlg_hwnd;
++    *phwnd = This->native ? This->native->window : This->dlg_hwnd;
+     return S_OK;
+ }
+ 
+diff --git a/dlls/comdlg32/unixlib.c b/dlls/comdlg32/unixlib.c
+new file mode 100644
+index 00000000..94fcbf1d
+--- /dev/null
++++ b/dlls/comdlg32/unixlib.c
+@@ -0,0 +1,227 @@
++/*
++ * Unix library of comdlg32, for file dialogs of the desktop
++ *
++ * WINE_FILE_DIALOG holds the path of a Unix program that shows the file dialogs. It is started for each
++ * dialog, and itemdlg.c talks to it over its standard input and output.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++
++#include "unixlib.h"
++
++extern char **environ;
++
++static const char *get_program(void)
++{
++    const char *path = getenv( "WINE_FILE_DIALOG" );
++    return path && path[0] == '/' && !access( path, X_OK ) ? path : NULL;
++}
++
++static NTSTATUS dialog_available( void *args )
++{
++    return get_program() ? STATUS_SUCCESS : STATUS_NOT_FOUND;
++}
++
++static NTSTATUS dialog_start( void *args )
++{
++    struct dialog_start_params *params = args;
++    const char *path = get_program();
++    char *argv[2], **env;
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attr;
++    sigset_t mask;
++    int fds[2], i, count = 0, ret;
++    pid_t pid;
++
++    if (!path) return STATUS_NOT_FOUND;
++
++    while (environ[count]) count++;
++    if (!(env = malloc( (count + 1) * sizeof(*env) ))) return STATUS_NO_MEMORY;
++    /* libraries that were loaded into this process on purpose are not for that one */
++    for (i = count = 0; environ[i]; i++) if (strncmp( environ[i], "LD_PRELOAD=", 11 )) env[count++] = environ[i];
++    env[count] = NULL;
++
++    if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds ))
++    {
++        free( env );
++        return STATUS_TOO_MANY_OPENED_FILES;
++    }
++
++    argv[0] = (char *)path;
++    argv[1] = NULL;
++    posix_spawn_file_actions_init( &actions );
++    posix_spawn_file_actions_adddup2( &actions, fds[1], 0 );
++    posix_spawn_file_actions_adddup2( &actions, fds[1], 1 );
++    posix_spawnattr_init( &attr );
++    sigemptyset( &mask );
++    posix_spawnattr_setsigmask( &attr, &mask );
++    sigaddset( &mask, SIGPIPE );
++    sigaddset( &mask, SIGCHLD );
++    posix_spawnattr_setsigdefault( &attr, &mask );
++    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF );
++    ret = posix_spawn( &pid, path, &actions, &attr, argv, env );
++    posix_spawnattr_destroy( &attr );
++    posix_spawn_file_actions_destroy( &actions );
++    free( env );
++    close( fds[1] );
++    if (ret)
++    {
++        close( fds[0] );
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    params->fd = fds[0];
++    params->pid = pid;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dialog_read( void *args )
++{
++    struct dialog_read_params *params = args;
++    ssize_t len;
++
++    do len = recv( params->fd, params->buffer, params->size, 0 );
++    while (len < 0 && errno == EINTR);
++    params->len = len > 0 ? len : 0;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dialog_write( void *args )
++{
++    struct dialog_write_params *params = args;
++    UINT pos = 0;
++
++    while (pos < params->size)
++    {
++        ssize_t len = send( params->fd, params->buffer + pos, params->size - pos, MSG_NOSIGNAL );
++        if (len < 0 && errno == EINTR) continue;
++        if (len <= 0) return STATUS_PIPE_BROKEN;
++        pos += len;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dialog_stop( void *args )
++{
++    struct dialog_stop_params *params = args;
++    int i, status;
++
++    shutdown( params->fd, SHUT_RDWR );
++    if (!params->pid) return STATUS_SUCCESS;
++
++    /* it ends by itself without the connection */
++    for (i = 0; i < 100; i++)
++    {
++        pid_t ret = waitpid( params->pid, &status, WNOHANG );
++        if (ret == params->pid || (ret < 0 && errno != EINTR)) break;
++        usleep( 20000 );
++    }
++    if (i == 100)
++    {
++        kill( params->pid, SIGKILL );
++        while (waitpid( params->pid, &status, 0 ) < 0 && errno == EINTR) /* nothing */;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dialog_close( void *args )
++{
++    struct dialog_close_params *params = args;
++
++    close( params->fd );
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    dialog_available,
++    dialog_start,
++    dialog_read,
++    dialog_write,
++    dialog_stop,
++    dialog_close,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++typedef ULONG PTR32;
++
++static NTSTATUS wow64_dialog_read( void *args )
++{
++    struct
++    {
++        int   fd;
++        UINT  size;
++        PTR32 buffer;
++        UINT  len;
++    } *params32 = args;
++    struct dialog_read_params params = { params32->fd, params32->size, ULongToPtr(params32->buffer) };
++    NTSTATUS status = dialog_read( &params );
++
++    params32->len = params.len;
++    return status;
++}
++
++static NTSTATUS wow64_dialog_write( void *args )
++{
++    struct
++    {
++        int   fd;
++        UINT  size;
++        PTR32 buffer;
++    } *params32 = args;
++    struct dialog_write_params params = { params32->fd, params32->size, ULongToPtr(params32->buffer) };
++
++    return dialog_write( &params );
++}
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    dialog_available,
++    dialog_start,
++    wow64_dialog_read,
++    wow64_dialog_write,
++    dialog_stop,
++    dialog_close,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif  /* _WIN64 */
+diff --git a/dlls/comdlg32/unixlib.h b/dlls/comdlg32/unixlib.h
+new file mode 100644
+index 00000000..5f5716e8
+--- /dev/null
++++ b/dlls/comdlg32/unixlib.h
+@@ -0,0 +1,62 @@
++/*
++ * Unix library of comdlg32, for file dialogs of the desktop
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++struct dialog_start_params
++{
++    int fd;             /* out: connection to the program */
++    int pid;            /* out */
++};
++
++struct dialog_read_params
++{
++    int   fd;
++    UINT  size;
++    char *buffer;
++    UINT  len;          /* out: 0 when the program is gone */
++};
++
++struct dialog_write_params
++{
++    int         fd;
++    UINT        size;
++    const char *buffer;
++};
++
++struct dialog_stop_params
++{
++    int fd;
++    int pid;            /* 0: only interrupt the reader; otherwise also wait for the program */
++};
++
++struct dialog_close_params
++{
++    int fd;             /* not before every thread is done with it */
++};
++
++enum dialog_funcs
++{
++    unix_dialog_available,
++    unix_dialog_start,
++    unix_dialog_read,
++    unix_dialog_write,
++    unix_dialog_stop,
++    unix_dialog_close,
++    unix_funcs_count
++};
