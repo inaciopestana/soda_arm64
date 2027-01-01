@@ -11,5 +11,7 @@ t "new file in a folder of Ubuntu" "file|$HOME/Desktop/Novo.docx;accept|" "" 'pa
 t "the folder first" "folder|$HOME/Desktop|;file|$HOME/Desktop/Novo.docx;accept|" "" 'path=Z:.*Desktop.Novo.docx'
 t "accents" "folder|$D|;file|$D/Novo.docx;accept|" "" 'path=Z:.*Trabalho.Novo.docx'
 t "replace" "folder|$D|;file|$D/Velho.docx;accept|" "" 'path=Z:.*Trabalho.Velho.docx'
+export BLOCK=1; t "like in Office: no special names" "folder|$D|;file|$D/Novo.docx;accept|" "" 'path=Z:.*Trabalho.Novo.docx'
+export BLOCK=2; t "like in Office: no folder can be opened" "folder|$D|;file|$D/Novo.docx;accept|" "" 'path=Z:.*Trabalho.Novo.docx'; unset BLOCK
 t "older" "file|$D/Doc2;accept|" older 'older=1 Z:.*Doc2.txt'
 "$r/bin/wineserver" -k; echo "FILE WINDOW failures=$bad"; exit $bad

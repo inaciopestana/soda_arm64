@@ -1,10 +1,12 @@
 /* Like Office: "Save As" with types of files, a menu and a check box of its own, and events. Then the older functions. The window is file-window.py. */
 #define COBJMACROS
 #include <stdio.h>
+#include <stdlib.h>
 #include <initguid.h>
 #include <windows.h>
 #include <shobjidl.h>
 #include <commdlg.h>
+#include "block.h"
 static int types, folders, buttons, checks; static IFileDialogCustomize *custom;
 static HRESULT STDMETHODCALLTYPE e_qi(IFileDialogEvents *i, REFIID r, void **o);
 static ULONG STDMETHODCALLTYPE e_ref(IFileDialogEvents *i) { return 1; }
@@ -34,6 +36,7 @@ int main(int argc, char **argv)
     COMDLG_FILTERSPEC spec[] = { { L"Word", L"*.docx" }, { L"PDF", L"*.pdf" } };
     IFileSaveDialog *d; IShellItem *item; WCHAR *path, name[MAX_PATH] = L"Doc1"; DWORD cookie; HRESULT hr; BOOL on = 0; UINT type = 0;
     OPENFILENAMEW o = { sizeof(o) };
+    if (getenv("BLOCK")) block();
     CoInitialize(NULL);
     if (argc > 1)
     {
