@@ -5,6 +5,7 @@ out=$1; here="$(cd "$(dirname "$0")" && pwd)"; w="$out/test"; mkdir -p "$w"
 x86_64-w64-mingw32-dlltool -d "$here/webservices.def" -l "$w/libwebservices.a"
 x86_64-w64-mingw32-gcc "$here/webservices-smoke.c" -O2 -w -o "$w/ws.exe" "$w/libwebservices.a"
 x86_64-w64-mingw32-gcc "$here/dialog-smoke.c" -O2 -w -o "$w/dialog.exe" -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lcomdlg32 -lgdi32
+x86_64-w64-mingw32-gcc "$here/file-window-smoke.c" -O2 -w -o "$w/filewindow.exe" -lole32 -luuid -lcomdlg32 -lshell32
 x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.exe" -lole32 -lruntimeobject
 x86_64-w64-mingw32-gcc "$here/animation-smoke.c" -O2 -w -o "$w/animation.exe"
 x86_64-w64-mingw32-g++ "$here/color-font-smoke.cpp" -municode -static -O2 -w -o "$w/colorfont.exe" -ldwrite
@@ -34,6 +35,14 @@ echo "== webservices"; { timeout 120 "$r/bin/wine" "$w/ws.exe" || true; } | tr -
 check "empty optional string" 'empty=ok' "$w/ws.log"; check "WsReadChars stops at the end of the element" 'text=ok' "$w/ws.log"
 echo "== file dialog"; { timeout 300 "$r/bin/wine" "$w/dialog.exe" || true; } | tr -d '\r' | tee "$w/dialog.log"
 check "file dialog in local and cloud folders" 'END failures=0' "$w/dialog.log"
+echo "== file dialogs in a window of the desktop"; C="$(readlink -f "$WINEPREFIX/drive_c")"; : > "$C/Doc2.txt"; chmod 755 "$here/file-window.py"; export FILE_WINDOW_LOG="$w/window.log"
+window() { { WINE_FILE_DIALOG="$here/file-window.py" FILE_WINDOW_SAY="$1" timeout 90 "$r/bin/wine" "$w/filewindow.exe" ${2:-} || true; } | tr -d '\r' | tee "$w/filewindow$2.log"; }
+window "type|1;selected|7|3;toggled|9|1;file|$C/New.pdf;accept|" ""; cat "$w/window.log"
+check "the file that was chosen there" 'path=C:\New.pdf type=2 checked=1' "$w/filewindow.log"
+if grep -q 'types=2 menu=73 check=91' "$w/filewindow.log"; then echo "OK   the events of it"; else echo "FAIL the events of it"; bad=$((bad+1)); fi
+check "the new extension is shown" 'name Doc1.pdf' "$w/window.log"
+window "file|$C/Doc2;accept|" older; check "older functions, with a question about replacing" 'older=1 C:\Doc2.txt' "$w/filewindowolder.log"; check "that question is asked there" 'ask Doc2.txt' "$w/window.log"
+rm -f "$C/Doc2.txt"
 echo "== window animation setting"
 for v in "" 0 "" 1 ""; do timeout 60 "$r/bin/wine" "$w/animation.exe" $v || true; done | tr -d '\r' | tee "$w/animation.log"
 if [ "$(tr '\n' ' ' < "$w/animation.log")" = "animation=1 animation=0 animation=0 animation=1 animation=1 " ]; then echo "OK   on by default, kept when changed"; else echo "FAIL window animation setting"; bad=$((bad+1)); fi
