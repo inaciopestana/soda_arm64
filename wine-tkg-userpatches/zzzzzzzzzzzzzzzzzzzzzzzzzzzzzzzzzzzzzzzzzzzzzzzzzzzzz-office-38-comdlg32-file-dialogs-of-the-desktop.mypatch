@@ -12,6 +12,7 @@ https://github.com/inaciopestana/Office365_on_ARM64_Termux (office/source/file-d
 is not set, or the program can't be used, can't show the folder or ends, the dialog of Wine is shown as before.
 
 diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
 index c298c080..376ee8bb 100644
 --- a/dlls/comdlg32/Makefile.in
 +++ b/dlls/comdlg32/Makefile.in
@@ -259,7 +260,7 @@ index 9d573759..83d748d8 100644
      default:
          ret = FALSE;
 diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
-index 237a95a9..c7366b7b 100644
+index 237a95a9..b08894ff 100644
 --- a/dlls/comdlg32/itemdlg.c
 +++ b/dlls/comdlg32/itemdlg.c
 @@ -31,6 +31,7 @@
@@ -541,7 +542,7 @@ index 237a95a9..c7366b7b 100644
  
      return FALSE;
  }
-@@ -2670,17 +2726,1049 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
+@@ -2670,17 +2726,1088 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
      return FALSE;
  }
  
@@ -924,16 +925,37 @@ index 237a95a9..c7366b7b 100644
 +static WCHAR *native_get_dos_name(const WCHAR *path)
 +{
 +    int len = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
++    struct dialog_get_dos_name_params params = { 0 };
 +    char *unix_name = malloc(len);
-+    WCHAR *ret = NULL;
 +
-+    if(unix_name)
++    if(!unix_name) return NULL;
++    WideCharToMultiByte(CP_UTF8, 0, path, -1, unix_name, len, NULL, NULL);
++    params.path = unix_name;
++    params.size = wcslen(path) + MAX_PATH;
++    if((params.name = malloc(params.size * sizeof(WCHAR))) && WINE_UNIX_CALL(unix_dialog_get_dos_name, &params))
 +    {
-+        WideCharToMultiByte(CP_UTF8, 0, path, -1, unix_name, len, NULL, NULL);
-+        ret = wine_get_dos_file_name(unix_name);
-+        free(unix_name);
++        WARN("No name for %s\n", debugstr_w(path));
++        free(params.name);
++        params.name = NULL;
 +    }
-+    return ret;
++    free(unix_name);
++    return params.name;
++}
++
++static char *native_get_unix_name(const WCHAR *name)
++{
++    struct dialog_get_unix_name_params params = { name };
++    UINT size;
++
++    params.size = 4 * MAX_PATH;
++    while((params.path = malloc(size = params.size)))
++    {
++        if(!WINE_UNIX_CALL(unix_dialog_get_unix_name, &params)) break;
++        free(params.path);
++        params.path = NULL;
++        if(params.size <= size) break;
++    }
++    return params.path;
 +}
 +
 +/* The place in the cloud that a parsing name leads to, without escapes. */
@@ -1001,7 +1023,7 @@ index 237a95a9..c7366b7b 100644
 +    {
 +        hr = SHCreateItemFromParsingName(dos, NULL, &IID_IShellItem, (void **)item);
 +        if(FAILED(hr)) WARN("No item for %s: %#lx\n", debugstr_w(dos), hr);
-+        HeapFree(GetProcessHeap(), 0, dos);
++        free(dos);
 +    }
 +    return hr;
 +}
@@ -1019,7 +1041,7 @@ index 237a95a9..c7366b7b 100644
 +    swprintf(path, len, L"%s/%s", native->folder, name);
 +    if((dos = native_get_dos_name(path)))
 +        ret = GetFileAttributesW(dos) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
-+    HeapFree(GetProcessHeap(), 0, dos);
++    free(dos);
 +    free(path);
 +    return ret;
 +}
@@ -1027,8 +1049,25 @@ index 237a95a9..c7366b7b 100644
 +static BOOL native_enter_folder(FileDialogImpl *This, IShellItem *item, const WCHAR *path, const WCHAR *name)
 +{
 +    struct native_dialog *native = This->native;
++    IShellItem *given = This->psi_setfolder;
++    HRESULT hr;
++    int i;
 +
-+    if(events_OnFolderChanging(This, item) != S_OK) return FALSE;
++    /* the application can send the dialog to another place: it calls SetFolder() and answers S_FALSE */
++    if(given) IShellItem_AddRef(given);
++    for(i = 0; i < 4; i++)
++    {
++        hr = events_OnFolderChanging(This, item);
++        if(hr != S_FALSE || !This->psi_setfolder || This->psi_setfolder == given) break;
++        if(given) IShellItem_Release(given);
++        item = given = This->psi_setfolder;
++        IShellItem_AddRef(given);
++    }
++    if(hr != S_OK)
++    {
++        if(given) IShellItem_Release(given);
++        return FALSE;
++    }
 +
 +    IShellItem_AddRef(item);
 +    if(This->psi_folder) IShellItem_Release(This->psi_folder);
@@ -1037,6 +1076,7 @@ index 237a95a9..c7366b7b 100644
 +    free(native->folder_name);
 +    native->folder = wcsdup(path);
 +    native->folder_name = wcsdup(name);
++    if(given) IShellItem_Release(given);
 +    events_OnFolderChange(This);
 +    return TRUE;
 +}
@@ -1262,7 +1302,7 @@ index 237a95a9..c7366b7b 100644
 +
 +            if(!name || !(dos = native_get_dos_name(line->fields[i]))) continue;
 +            if(SUCCEEDED(SHParseDisplayName(dos, NULL, &pidls[count], 0, NULL))) count++;
-+            HeapFree(GetProcessHeap(), 0, dos);
++            free(dos);
 +            if(line->count == 2) wcscpy(names, name + 1);
 +            else
 +            {
@@ -1308,7 +1348,7 @@ index 237a95a9..c7366b7b 100644
 +        {
 +            if(!(dos = native_get_dos_name(path))) goto done;
 +            wcsncat(names, dos, len - wcslen(names) - 1);
-+            HeapFree(GetProcessHeap(), 0, dos);
++            free(dos);
 +        }
 +        else wcscat(names, name + 1);
 +        if(native->file_count > 1) wcscat(names, L"\"");
@@ -1446,7 +1486,7 @@ index 237a95a9..c7366b7b 100644
 +    }
 +    if(folder && !url && SUCCEEDED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &path)))
 +    {
-+        unix_path = wine_get_unix_file_name(path);
++        unix_path = native_get_unix_name(path);
 +        CoTaskMemFree(path);
 +    }
 +    strbuf_field(&buf, "folder");
@@ -1454,7 +1494,7 @@ index 237a95a9..c7366b7b 100644
 +    strbuf_fieldW(&buf, url);
 +    strbuf_end(&buf);
 +    native_send(native, &buf);
-+    HeapFree(GetProcessHeap(), 0, unix_path);
++    free(unix_path);
 +    cloud = url != NULL;
 +    CoTaskMemFree(url);
 +
@@ -1592,7 +1632,7 @@ index 237a95a9..c7366b7b 100644
      if (COMDLG32_hActCtx != INVALID_HANDLE_VALUE)
          ActivateActCtx(COMDLG32_hActCtx, &ctx_cookie);
  
-@@ -3194,6 +4282,8 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
+@@ -3194,6 +4321,8 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
  
      if(This->dlg_hwnd)
          EndDialog(This->dlg_hwnd, hr);
@@ -1601,7 +1641,7 @@ index 237a95a9..c7366b7b 100644
  
      return S_OK;
  }
-@@ -4167,7 +5257,7 @@ static HRESULT WINAPI IOleWindow_fnGetWindow(IOleWindow *iface, HWND *phwnd)
+@@ -4167,7 +5296,7 @@ static HRESULT WINAPI IOleWindow_fnGetWindow(IOleWindow *iface, HWND *phwnd)
  {
      FileDialogImpl *This = impl_from_IOleWindow(iface);
      TRACE("%p (%p)\n", This, phwnd);
@@ -1612,10 +1652,10 @@ index 237a95a9..c7366b7b 100644
  
 diff --git a/dlls/comdlg32/unixlib.c b/dlls/comdlg32/unixlib.c
 new file mode 100644
-index 00000000..94fcbf1d
+index 00000000..097ca2a9
 --- /dev/null
 +++ b/dlls/comdlg32/unixlib.c
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,299 @@
 +/*
 + * Unix library of comdlg32, for file dialogs of the desktop
 + *
@@ -1785,6 +1825,44 @@ index 00000000..94fcbf1d
 +    return STATUS_SUCCESS;
 +}
 +
++/* Like wine_get_dos_file_name() and wine_get_unix_file_name(), which open the file, the first one as \??\unix\...:
++ * that fails in applications that replace the functions of ntdll for files, like Office. */
++static NTSTATUS dialog_get_dos_name( void *args )
++{
++    struct dialog_get_dos_name_params *params = args;
++    WCHAR *name = NULL;
++    NTSTATUS status = ntdll_get_dos_file_name( params->path, &name, FILE_OPEN_IF );
++    UINT len = 0;
++
++    if (status && status != STATUS_NO_SUCH_FILE)
++    {
++        free( name );
++        return status;
++    }
++    while (name[len]) len++;
++    status = ++len > params->size ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
++    if (!status) memcpy( params->name, name, len * sizeof(WCHAR) );
++    params->size = len;
++    free( name );
++    return status;
++}
++
++static NTSTATUS dialog_get_unix_name( void *args )
++{
++    struct dialog_get_unix_name_params *params = args;
++    char *path = NULL;
++    NTSTATUS status = ntdll_get_unix_file_name( params->name, &path, FILE_OPEN );
++    UINT len;
++
++    if (status) return status;
++    len = strlen( path ) + 1;
++    status = len > params->size ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
++    if (!status) memcpy( params->path, path, len );
++    params->size = len;
++    free( path );
++    return status;
++}
++
 +const unixlib_entry_t __wine_unix_call_funcs[] =
 +{
 +    dialog_available,
@@ -1793,6 +1871,8 @@ index 00000000..94fcbf1d
 +    dialog_write,
 +    dialog_stop,
 +    dialog_close,
++    dialog_get_dos_name,
++    dialog_get_unix_name,
 +};
 +
 +C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
@@ -1830,6 +1910,36 @@ index 00000000..94fcbf1d
 +    return dialog_write( &params );
 +}
 +
++static NTSTATUS wow64_dialog_get_dos_name( void *args )
++{
++    struct
++    {
++        PTR32 path;
++        PTR32 name;
++        UINT  size;
++    } *params32 = args;
++    struct dialog_get_dos_name_params params = { ULongToPtr(params32->path), ULongToPtr(params32->name), params32->size };
++    NTSTATUS status = dialog_get_dos_name( &params );
++
++    params32->size = params.size;
++    return status;
++}
++
++static NTSTATUS wow64_dialog_get_unix_name( void *args )
++{
++    struct
++    {
++        PTR32 name;
++        PTR32 path;
++        UINT  size;
++    } *params32 = args;
++    struct dialog_get_unix_name_params params = { ULongToPtr(params32->name), ULongToPtr(params32->path), params32->size };
++    NTSTATUS status = dialog_get_unix_name( &params );
++
++    params32->size = params.size;
++    return status;
++}
++
 +const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 +{
 +    dialog_available,
@@ -1838,6 +1948,8 @@ index 00000000..94fcbf1d
 +    wow64_dialog_write,
 +    dialog_stop,
 +    dialog_close,
++    wow64_dialog_get_dos_name,
++    wow64_dialog_get_unix_name,
 +};
 +
 +C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
@@ -1845,10 +1957,10 @@ index 00000000..94fcbf1d
 +#endif  /* _WIN64 */
 diff --git a/dlls/comdlg32/unixlib.h b/dlls/comdlg32/unixlib.h
 new file mode 100644
-index 00000000..5f5716e8
+index 00000000..d8fdb2d5
 --- /dev/null
 +++ b/dlls/comdlg32/unixlib.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,78 @@
 +/*
 + * Unix library of comdlg32, for file dialogs of the desktop
 + *
@@ -1901,6 +2013,20 @@ index 00000000..5f5716e8
 +    int fd;             /* not before every thread is done with it */
 +};
 +
++struct dialog_get_dos_name_params
++{
++    const char *path;
++    WCHAR      *name;
++    UINT        size;   /* in characters; out: what is needed */
++};
++
++struct dialog_get_unix_name_params
++{
++    const WCHAR *name;
++    char        *path;
++    UINT         size;  /* out: what is needed */
++};
++
 +enum dialog_funcs
 +{
 +    unix_dialog_available,
@@ -1909,5 +2035,7 @@ index 00000000..5f5716e8
 +    unix_dialog_write,
 +    unix_dialog_stop,
 +    unix_dialog_close,
++    unix_dialog_get_dos_name,
++    unix_dialog_get_unix_name,
 +    unix_funcs_count
 +};
