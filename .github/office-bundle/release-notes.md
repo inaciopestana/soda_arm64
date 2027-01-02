@@ -6,9 +6,13 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## Word checks its fonts without asking the server
+
+New since `soda-office365-r10`: each time Word opens, it looks for the files of the 1,483 fonts of Microsoft's cloud catalog, one by one, before it shows its window. For each one, Wine opened the folder, listed it and closed it, with 4 requests to its server. Now a file with an exact name is found from its attributes, without the server, and with the same answer as before: **12 times faster** on ARM64 (0.097 → 0.008 ms each). On the tablet, that part of the opening of Word went from 1.1 s to about half. Patch `*-office-41`.
+
 ## PowerPoint opens in half the time
 
-New since `soda-office365-r9`, measured on the tablet on 2 January 2027, from the click to the main window of PowerPoint: **9.4 → 4.8 s** (average of four openings before and three after).
+Since `soda-office365-r10`, measured on the tablet on 2 January 2027, from the click to the main window of PowerPoint: **9.4 → 4.8 s** (average of four openings before and three after).
 
 When a window received the focus, Wine told every window of the desktop about the color palette, which only screens of 256 colors have, and waited up to 2 seconds for each answer. Two windows of PowerPoint do not answer while it opens: it stood still for 4 seconds, with the processor idle. Now Wine only does this on a screen with a palette, as Windows does. Word and Excel never had this wait. Patch `*-office-39`.
 
@@ -75,7 +79,7 @@ What was slow (patches `*-office-15` to `*-office-21` and `fex-userpatches/`), w
 | `ntdll` | native calls between the DLLs of Office went through the x64 emulator: 138 ns instead of 2 |
 | FEX | from native to x64 code, the block cache was not used: 135 ns instead of 15 |
 
-To go back, the releases [`soda-office365-r9`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r9), [`soda-office365-r8`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r8), [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
+To go back, the releases [`soda-office365-r10`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r10), [`soda-office365-r9`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r9), [`soda-office365-r8`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r8), [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
 
 ## Fixes
 
