@@ -1,0 +1,152 @@
+kernelbase: Find a file by its exact name without listing its directory.
+
+FindFirstFile() with a name without wildcards opened the directory, listed it and closed it: 4 requests to the server and more than 40
+system calls. Word does it for each one of the 1,483 fonts of Microsoft's cloud catalog, in its main thread, each time it opens:
+more than a second on a Snapdragon 8 Gen 2. The attributes of the file have everything that the answer needs, except the real case
+of its name: so the name is looked up exactly as it was given, and if it isn't found that way, the directory is listed as before.
+
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -1266,6 +1266,95 @@ static WCHAR *fixup_mask( const WCHAR *mask )
+ }
+ 
+ 
++/* short name of a file, the same that ntdll gives in a directory listing; FALSE if it can't be told from here */
++static BOOL get_listing_short_name( const WCHAR *name, int len, WCHAR *buffer )
++{
++    static const WCHAR invalid_dos_chars[] = L"*?<>|\"+=,;[] \345";
++    static const char hash_chars[32] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
++    const WCHAR *p, *ext = NULL, *end = name + len;
++    unsigned short hash = 0xbeef;
++    WCHAR *dst = buffer;
++    int i, dot = -1;
++    BOOL legal = len <= 12 && name[0] != '.';
++
++    for (i = 0; i < len; i++)
++    {
++        if (name[i] < ' ' || name[i] > 0x7e || name[i] == ':') return FALSE;  /* the case tables of ntdll would be needed */
++        if (wcschr( invalid_dos_chars, name[i] ) || name[i] == '/' || name[i] == '\\') legal = FALSE;
++        if (name[i] != '.') continue;
++        if (dot != -1) legal = FALSE;
++        dot = i;
++    }
++    if (legal && (dot == -1 ? len <= 8 : (dot <= 8 && len - dot > 1 && len - dot < 5)))
++    {
++        *dst = 0;
++        return TRUE;
++    }
++
++#define LOWER(ch) ((ch) >= 'A' && (ch) <= 'Z' ? (ch) + 'a' - 'A' : (ch))
++#define UPPER(ch) ((ch) >= 'a' && (ch) <= 'z' ? (ch) + 'A' - 'a' : (ch))
++    for (p = name; p < end - 1; p++) hash = (hash << 3) ^ (hash >> 5) ^ LOWER( *p ) ^ (LOWER( p[1] ) << 8);
++    hash = (hash << 3) ^ (hash >> 5) ^ LOWER( *p );
++
++    p = name;
++    while (*p == '.') ++p;
++    for (p = p + 1; p < end - 1; p++) if (*p == '.') ext = p;
++
++    for (i = 4, p = name; i > 0; p++)
++    {
++        if (p == end || p == ext) break;
++        if (*p == '.') continue;
++        *dst++ = wcschr( invalid_dos_chars, *p ) ? '_' : UPPER( *p );
++        i--;
++    }
++    while (i-- >= 0) *dst++ = '~';
++    *dst++ = hash_chars[(hash >> 10) & 0x1f];
++    *dst++ = hash_chars[(hash >> 5) & 0x1f];
++    *dst++ = hash_chars[hash & 0x1f];
++    if (ext)
++    {
++        *dst++ = '.';
++        for (i = 3, ext++; i > 0 && ext < end; i--, ext++)
++            *dst++ = wcschr( invalid_dos_chars, *ext ) ? '_' : UPPER( *ext );
++    }
++#undef LOWER
++#undef UPPER
++    *dst = 0;
++    return TRUE;
++}
++
++
++/* Find a file by its exact name from its attributes, without opening and listing its directory. The name is looked up as it was
++ * given, so that there is no doubt about the case of the one on disk. Everything else is left to the directory listing. */
++static BOOL find_exact_file( const UNICODE_STRING *nt_name, const WCHAR *name, FINDEX_INFO_LEVELS level, WIN32_FIND_DATAW *data )
++{
++    FILE_NETWORK_OPEN_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    WCHAR short_name[14];
++    int len = wcslen( name );
++
++    if (!len || len >= ARRAY_SIZE(data->cFileName) || wcschr( name, '~' )) return FALSE;
++    if (!get_listing_short_name( name, len, short_name )) return FALSE;
++
++    InitializeObjectAttributes( &attr, (UNICODE_STRING *)nt_name, 0, 0, NULL );
++    if (NtQueryFullAttributesFile( &attr, &info )) return FALSE;
++    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return FALSE;
++
++    data->dwFileAttributes = info.FileAttributes;
++    data->ftCreationTime   = *(FILETIME *)&info.CreationTime;
++    data->ftLastAccessTime = *(FILETIME *)&info.LastAccessTime;
++    data->ftLastWriteTime  = *(FILETIME *)&info.LastWriteTime;
++    data->nFileSizeHigh    = info.EndOfFile.QuadPart >> 32;
++    data->nFileSizeLow     = (DWORD)info.EndOfFile.QuadPart;
++    data->dwReserved0      = 0;
++    data->dwReserved1      = 0;
++    wcscpy( data->cFileName, name );
++    if (level != FindExInfoBasic) wcscpy( data->cAlternateFileName, short_name );
++    else data->cAlternateFileName[0] = 0;
++    return TRUE;
++}
++
++
+ /******************************************************************************
+  *	FindFirstFileExW   (kernelbase.@)
+  */
+@@ -1274,7 +1363,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+                                                   LPVOID filter, DWORD flags )
+ {
+     WCHAR *mask;
+-    BOOL has_wildcard = FALSE;
++    BOOL has_wildcard = FALSE, exact = FALSE;
+     FIND_FIRST_INFO *info = NULL;
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES attr;
+@@ -1340,8 +1429,10 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+     }
+     else
+     {
+-        nt_name.Length = (mask - nt_name.Buffer) * sizeof(WCHAR);
++        has_wildcard = wcspbrk( mask, L"*?<>\"" ) != NULL;
++        exact = !has_wildcard && search_op == FindExSearchNameMatch && find_exact_file( &nt_name, mask, level, data );
+         has_wildcard = wcspbrk( mask, L"*?<>" ) != NULL;
++        nt_name.Length = (mask - nt_name.Buffer) * sizeof(WCHAR);
+         if (has_wildcard)
+         {
+             size = 8192;
+@@ -1366,9 +1457,14 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+     }
+ 
+     InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    status = NtOpenFile( &info->handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
+-                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+-                         FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT );
++    if (exact)
++    {
++        info->handle = 0;
++        status = STATUS_SUCCESS;
++    }
++    else status = NtOpenFile( &info->handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
++                              FILE_SHARE_READ | FILE_SHARE_WRITE,
++                              FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT );
+     if (status != STATUS_SUCCESS)
+     {
+         if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+@@ -1398,6 +1494,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+         CloseHandle( info->handle );
+         info->handle = 0;
+     }
++    else if (exact) info->data_size = 0;  /* we have everything */
+     else
+     {
+         WCHAR *fixedup_mask = mask;
