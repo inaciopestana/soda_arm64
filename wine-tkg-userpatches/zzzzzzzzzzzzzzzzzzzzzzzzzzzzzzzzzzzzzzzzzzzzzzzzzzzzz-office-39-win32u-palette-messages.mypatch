@@ -1,0 +1,49 @@
+win32u: Only send the palette messages when the display has a palette.
+
+set_active_window() sends WM_QUERYNEWPALETTE, and if the window returns TRUE, WM_PALETTEISCHANGING to all the top-level windows,
+with a timeout of 2 seconds for each. Windows only sends them when the display has a palette (256 colors or less), so programs
+still return TRUE. PowerPoint does, while two of its threads don't process their messages: it waited 2 x 2 seconds in SetFocus()
+each time it was opened.
+
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2038,8 +2038,9 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+     {
+         NtUserNotifyWinEvent( EVENT_SYSTEM_FOREGROUND, hwnd, 0, 0 );
+ 
+-        /* send palette messages */
+-        if (send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
++        /* send palette messages; Windows only does it when the display has a palette. On the others, a window that returns TRUE
++         * would wait here up to 2 seconds for each top-level window whose thread doesn't process its messages. */
++        if (is_palette_display() && send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
+             send_message_timeout( HWND_BROADCAST, WM_PALETTEISCHANGING, (WPARAM)hwnd, 0,
+                                   SMTO_ABORTIFHUNG, 2000, FALSE );
+         if (!is_window(hwnd)) return FALSE;
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3220,6 +3220,15 @@ static void release_display_dc( HDC hdc )
+     pthread_mutex_unlock( &display_dc_lock );
+ }
+ 
++/* check if the display uses a palette, i.e. 256 colors or less */
++BOOL is_palette_display(void)
++{
++    HDC hdc = get_display_dc();
++    BOOL ret = !!(NtGdiGetDeviceCaps( hdc, RASTERCAPS ) & RC_PALETTE);
++    release_display_dc( hdc );
++    return ret;
++}
++
+ /* display_lock must be held, keep in sync with server/window.c */
+ static struct monitor *get_monitor_from_rect( RECT rect, UINT flags, UINT dpi, MONITOR_DPI_TYPE type )
+ {
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -163,6 +163,7 @@ extern DWORD get_dialog_base_units(void);
+ extern LONG get_char_dimensions( HDC hdc, TEXTMETRICW *metric, int *height );
+ extern HBITMAP get_display_bitmap(void);
+ extern INT get_display_depth( UNICODE_STRING *name );
++extern BOOL is_palette_display(void);
+ extern RECT get_display_rect( const WCHAR *display );
+ extern UINT get_win_monitor_dpi( HWND hwnd, UINT *raw_dpi );
+ extern UINT round_fractional_dpi( UINT dpi );
