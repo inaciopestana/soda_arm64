@@ -3,22 +3,37 @@ on:
   push:
     branches: [test/quick]
 permissions:
-  contents: read
+  actions: read
+  contents: write
 jobs:
   test:
     runs-on: ubuntu-24.04-arm
     env:
       GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: "53300403192"
     steps:
       - uses: actions/checkout@v7
       - name: packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 xvfb xauth unzip libfreetype6 libfontconfig1 libgnutls30t64 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
+          sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 xvfb xauth unzip xfwm4 dbus-x11 libfreetype6 libfontconfig1 libgnutls30t64 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
             libxinerama1 libxcomposite1 libxxf86vm1 libdbus-1-3 libgl1 libegl1 libvulkan1 libsecret-1-0 fonts-dejavu-core >/dev/null
-      - name: the release
+      - name: the release and the corrected file
         run: |
-          mkdir -p "$HOME/q/r"; cd "$HOME/q/r"; gh release download soda-office365-r8 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
-          sha256sum -c *.sha256; unzip -q soda-office365-arm64.zip; bash soda-office365-arm64/install.sh "$HOME/q/new"; ls "$HOME/q/new"
-      - name: file window
-        run: xvfb-run -a -s '-screen 0 1280x900x24' bash .github/quick-test/fw/fw.sh "$(ls -d "$HOME"/q/new/soda-* | head -1)"
+          mkdir -p "$HOME/q/r" "$HOME/q/dl"; cd "$HOME/q/r"; gh release download soda-office365-r9 -R "$GITHUB_REPOSITORY" -p 'soda-office365-arm64.zip*'
+          sha256sum -c *.sha256; unzip -q soda-office365-arm64.zip; bash soda-office365-arm64/install.sh "$HOME/q/old"; cp -a "$HOME/q/old" "$HOME/q/new"
+          cd "$HOME/q/dl"; gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY"; N="$(find . -name win32u.so | head -1)"; for s in "$N" "$(ls "$HOME"/q/new/soda-*/lib/wine/aarch64-unix/win32u.so)"; do readelf -d "$s" | grep NEEDED; nm -D --defined-only "$s" | awk '{print $3}' | sort | md5sum; done
+          cp --remove-destination "$N" "$(ls "$HOME"/q/new/soda-*/lib/wine/aarch64-unix/win32u.so)"; cmp "$N" "$(ls "$HOME"/q/old/soda-*/lib/wine/aarch64-unix/win32u.so)" || true
+      - name: compare
+        run: |
+          x86_64-w64-mingw32-gcc .github/quick-test/pal/palette-smoke.c -O2 -w -o "$HOME/q/palette.exe" -luser32 -lgdi32
+          cat > "$HOME/q/t.sh" <<'S'
+          xfwm4 > /dev/null 2>&1 & sleep 2
+          for v in old new; do r="$(ls -d "$HOME"/q/$v/soda-*)"; export WINEPREFIX="$HOME/q/p-$v" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder=d;mscoree=d;mshtml=d' FEX_APP_CONFIG="$r/share/fex-emu/Config.json" FEX_APP_CONFIG_LOCATION="$r/share/fex-emu"
+            timeout 600 "$r/bin/wine" wineboot -u 2>/dev/null; echo "== $v"; for i in 1 2; do timeout 90 "$r/bin/wine" "$HOME/q/palette.exe" 2>/dev/null; done; "$r/bin/wineserver" -k; "$r/bin/wineserver" -w; done
+          S
+          xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- bash "$HOME/q/t.sh"
+      - name: keep the corrected file on a branch of its own
+        run: |
+          cd "$HOME/q"; mkdir -p pub/lib/wine/aarch64-unix; cp "$(find dl -name win32u.so | head -1)" pub/lib/wine/aarch64-unix/; cd pub; (find lib -type f -exec sha256sum {} +) > SHA256SUMS; cat SHA256SUMS; git init -q -b quick-dlls-palette; git add -A
+          git -c user.name=quick-test -c user.email=noreply@github.com commit -qm "win32u.so without the palette messages, from run $BUILD_RUN"; git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" quick-dlls-palette
