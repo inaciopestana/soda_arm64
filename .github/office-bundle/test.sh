@@ -10,6 +10,7 @@ x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.
 x86_64-w64-mingw32-gcc "$here/animation-smoke.c" -O2 -w -o "$w/animation.exe"
 x86_64-w64-mingw32-g++ "$here/color-font-smoke.cpp" -municode -static -O2 -w -o "$w/colorfont.exe" -ldwrite
 x86_64-w64-mingw32-gcc "$here/focus-event-smoke.c" -O2 -w -o "$w/focus.exe" -lole32 -loleaut32 -luuid
+x86_64-w64-mingw32-gcc "$here/palette-smoke.c" -O2 -w -o "$w/palette.exe" -luser32 -lgdi32
 x86_64-w64-mingw32-gcc "$here/../soda-registry-notify.c" -O2 -w -o "$w/notify.exe" -ladvapi32
 x86_64-w64-mingw32-gcc "$here/../soda-relative-security-descriptor-smoke.c" -O2 -w -o "$w/descriptor.exe" -ladvapi32
 x86_64-w64-mingw32-g++ "$here/../soda-d2d-combine-smoke.cpp" -static -O2 -w -o "$w/combine.exe" -ld2d1 -lole32 -luuid
@@ -56,6 +57,7 @@ check "colors listed out of order" 'colored=40 layers=80' "$w/colorfont.log"
 echo "== focus events"
 for v in 0 1; do timeout 90 "$r/bin/wine" "$w/focus.exe" $v || true; done | tr -d '\r' | tee "$w/focus.log"
 if [ "$(grep -cFx 'RESULT not frozen' "$w/focus.log")" = 2 ]; then echo "OK   a focus event comes to an end"; else echo "FAIL focus events"; bad=$((bad+1)); fi
+echo "== focus and the palette"; run 90 palette; check "no wait for windows that do not answer about the palette" 'RESULT no wait' "$w/palette.log"
 echo "== windows.ui used with Office 2108"
 cp "$r/share/office365/windows.ui.2108.dll" "$WINEPREFIX/drive_c/windows/system32/"
 "$r/bin/wine" reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.Composition.CompositionEffectSourceParameter' /v DllPath /d 'C:\windows\system32\windows.ui.2108.dll' /f
