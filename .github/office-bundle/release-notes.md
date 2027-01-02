@@ -12,6 +12,8 @@ New since `soda-office365-r9`, measured on the tablet on 2 January 2027, from th
 
 When a window received the focus, Wine told every window of the desktop about the color palette, which only screens of 256 colors have, and waited up to 2 seconds for each answer. Two windows of PowerPoint do not answer while it opens: it stood still for 4 seconds, with the processor idle. Now Wine only does this on a screen with a palette, as Windows does. Word and Excel never had this wait. Patch `*-office-39`.
 
+The three apps also gain 0.4 to 0.5 seconds of the processor: `d2d1` compiled its own shaders, always the same ones, in each program. Now it has them compiled. Patch `*-office-40`.
+
 ## Open and save in the file window of Ubuntu
 
 Since `soda-office365-r9`: with `WINE_FILE_DIALOG` set to the path of a Unix program, *Open*, *Save As* and the choice of a folder are a window of that program, in the place of the one of Wine. The guide above brings one made with GTK, with the bookmarks of the file manager and the OneDrive folder: documents of Office are opened and saved straight in the cloud, with AutoSave and versions. Confirmed on the tablet on 1 January 2027, with files of the tablet and of OneDrive.

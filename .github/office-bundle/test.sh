@@ -10,6 +10,7 @@ x86_64-w64-mingw32-gcc "$here/../soda-office-winrt-smoke.c" -O2 -w -o "$w/winrt.
 x86_64-w64-mingw32-gcc "$here/animation-smoke.c" -O2 -w -o "$w/animation.exe"
 x86_64-w64-mingw32-g++ "$here/color-font-smoke.cpp" -municode -static -O2 -w -o "$w/colorfont.exe" -ldwrite
 x86_64-w64-mingw32-gcc "$here/focus-event-smoke.c" -O2 -w -o "$w/focus.exe" -lole32 -loleaut32 -luuid
+x86_64-w64-mingw32-g++ "$here/first-device-smoke.cpp" -static -O2 -w -o "$w/first.exe" -ld2d1 -ld3d11 -ldxgi -luuid
 x86_64-w64-mingw32-gcc "$here/palette-smoke.c" -O2 -w -o "$w/palette.exe" -luser32 -lgdi32
 x86_64-w64-mingw32-gcc "$here/../soda-registry-notify.c" -O2 -w -o "$w/notify.exe" -ladvapi32
 x86_64-w64-mingw32-gcc "$here/../soda-relative-security-descriptor-smoke.c" -O2 -w -o "$w/descriptor.exe" -ladvapi32
@@ -58,6 +59,9 @@ echo "== focus events"
 for v in 0 1; do timeout 90 "$r/bin/wine" "$w/focus.exe" $v || true; done | tr -d '\r' | tee "$w/focus.log"
 if [ "$(grep -cFx 'RESULT not frozen' "$w/focus.log")" = 2 ]; then echo "OK   a focus event comes to an end"; else echo "FAIL focus events"; bad=$((bad+1)); fi
 echo "== focus and the palette"; run 90 palette; check "no wait for windows that do not answer about the palette" 'RESULT no wait' "$w/palette.log"
+echo "== the first Direct2D device"; run 120 first; check "the shaders of d2d1 are ready" 'RESULT no shader was compiled' "$w/first.log"; check "shapes drawn with them" 'RESULT the shapes were drawn' "$w/first.log"
+{ WINEDEBUG=+d2d timeout 120 "$r/bin/wine" "$w/first.exe" 2>&1 || true; } | tr -d '\r' | grep -a 'shape_shaders\.h' | sed 's/.*Shader/Shader/' | sort -u > "$w/shaders.log"; cat "$w/shaders.log"
+echo "$(grep -c ' is the one in ' "$w/shaders.log") the same, $(grep -c ' is not the one in ' "$w/shaders.log") different" > "$w/shaders2.log"; check "they are what the compiler gives" '6 the same, 0 different' "$w/shaders2.log"
 echo "== windows.ui used with Office 2108"
 cp "$r/share/office365/windows.ui.2108.dll" "$WINEPREFIX/drive_c/windows/system32/"
 "$r/bin/wine" reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.Composition.CompositionEffectSourceParameter' /v DllPath /d 'C:\windows\system32\windows.ui.2108.dll' /f
