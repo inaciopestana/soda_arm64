@@ -1,0 +1,5 @@
+d60aa336c5cea311d59a22e2af7bbeae8397bd475530f1d13156d196a5cab8f4  lib/wine/aarch64-windows/d2d1.dll
+ad4e8ae92b88b252ea8c7301f9d8b18935bb2444264376d2959b4285f623b48b  lib/wine/aarch64-windows/ntdll.dll
+5fb7eb7f7e4f7d582b7315f15dcf9f52f442a631016f2de271e4ce8e2216fead  lib/wine/aarch64-windows/kernelbase.dll
+c54d508b43c7fd3cef67d5bd2cea6999f1f4d29086119a576de4ca457c9f4adf  lib/wine/aarch64-unix/ntdll.so
+b017084eb07fe983a3962f044dd1503b5f65f0203d216a53d8241bfb1c9378a0  lib/wine/aarch64-unix/win32u.so
