@@ -6,9 +6,15 @@ The fixes were developed and confirmed one by one on a Galaxy Tab S9 (Snapdragon
 
 Full guide and installer (Ubuntu chroot, desktop, Office): https://github.com/inaciopestana/Office365_on_ARM64_Termux
 
+## PowerPoint opens in half the time
+
+New since `soda-office365-r9`, measured on the tablet on 2 January 2027, from the click to the main window of PowerPoint: **9.4 → 4.8 s** (average of four openings before and three after).
+
+When a window received the focus, Wine told every window of the desktop about the color palette, which only screens of 256 colors have, and waited up to 2 seconds for each answer. Two windows of PowerPoint do not answer while it opens: it stood still for 4 seconds, with the processor idle. Now Wine only does this on a screen with a palette, as Windows does. Word and Excel never had this wait. Patch `*-office-39`.
+
 ## Open and save in the file window of Ubuntu
 
-New since `soda-office365-r8`: with `WINE_FILE_DIALOG` set to the path of a Unix program, *Open*, *Save As* and the choice of a folder are a window of that program, in the place of the one of Wine. The guide above brings one made with GTK, with the bookmarks of the file manager and the OneDrive folder: documents of Office are opened and saved straight in the cloud, with AutoSave and versions. Confirmed on the tablet on 1 January 2027, with files of the tablet and of OneDrive.
+Since `soda-office365-r9`: with `WINE_FILE_DIALOG` set to the path of a Unix program, *Open*, *Save As* and the choice of a folder are a window of that program, in the place of the one of Wine. The guide above brings one made with GTK, with the bookmarks of the file manager and the OneDrive folder: documents of Office are opened and saved straight in the cloud, with AutoSave and versions. Confirmed on the tablet on 1 January 2027, with files of the tablet and of OneDrive.
 
 Wine still does the rest: types of files, extensions, *Tools* and the other buttons that Office adds. Without the variable, or if the program is missing or fails, the window of Wine is shown as before. Patch `*-office-38`; the program is in [`office/source/file-dialog`](https://github.com/inaciopestana/Office365_on_ARM64_Termux/tree/main/office/source/file-dialog).
 
@@ -67,7 +73,7 @@ What was slow (patches `*-office-15` to `*-office-21` and `fex-userpatches/`), w
 | `ntdll` | native calls between the DLLs of Office went through the x64 emulator: 138 ns instead of 2 |
 | FEX | from native to x64 code, the block cache was not used: 135 ns instead of 15 |
 
-To go back, the releases [`soda-office365-r8`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r8), [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
+To go back, the releases [`soda-office365-r9`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r9), [`soda-office365-r8`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r8), [`soda-office365-r7`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r7) and [`soda-office365-r3`](https://github.com/inaciopestana/soda_arm64/releases/tag/soda-office365-r3) (from before the work on speed) stay available.
 
 ## Fixes
 
