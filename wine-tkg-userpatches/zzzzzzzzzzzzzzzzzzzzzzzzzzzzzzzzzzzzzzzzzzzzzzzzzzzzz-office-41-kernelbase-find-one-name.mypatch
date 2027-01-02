@@ -1,16 +1,19 @@
-kernelbase: Find a file by its exact name without listing its directory.
+kernelbase, ntdll: Find a file by its exact name without listing its directory.
 
 FindFirstFile() with a name without wildcards opened the directory, listed it and closed it: 4 requests to the server and more than 40
 system calls. Word does it for each one of the 1,483 fonts of Microsoft's cloud catalog, in its main thread, each time it opens:
-more than a second on a Snapdragon 8 Gen 2. The attributes of the file have everything that the answer needs, except the real case
-of its name: so the name is looked up exactly as it was given, and if it isn't found that way, the directory is listed as before.
+about a second on a Snapdragon 8 Gen 2. The attributes of the file have everything that the answer needs, except the real case
+of its name: wine_check_exact_file_name() confirms, without the server, that it is the one that was asked for. If it isn't, or if the
+file isn't found, the directory is listed as before.
 
 --- a/dlls/kernelbase/file.c
 +++ b/dlls/kernelbase/file.c
-@@ -1266,6 +1266,95 @@ static WCHAR *fixup_mask( const WCHAR *mask )
+@@ -1266,6 +1266,98 @@ static WCHAR *fixup_mask( const WCHAR *mask )
  }
  
  
++extern NTSTATUS WINAPI wine_check_exact_file_name( const OBJECT_ATTRIBUTES *attr );
++
 +/* short name of a file, the same that ntdll gives in a directory listing; FALSE if it can't be told from here */
 +static BOOL get_listing_short_name( const WCHAR *name, int len, WCHAR *buffer )
 +{
@@ -69,8 +72,8 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
 +}
 +
 +
-+/* Find a file by its exact name from its attributes, without opening and listing its directory. The name is looked up as it was
-+ * given, so that there is no doubt about the case of the one on disk. Everything else is left to the directory listing. */
++/* Find a file by its exact name from its attributes, without opening and listing its directory. Only if the name on disk is the
++ * same one, including the case of the letters: everything else is left to the directory listing. */
 +static BOOL find_exact_file( const UNICODE_STRING *nt_name, const WCHAR *name, FINDEX_INFO_LEVELS level, WIN32_FIND_DATAW *data )
 +{
 +    FILE_NETWORK_OPEN_INFORMATION info;
@@ -81,7 +84,8 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
 +    if (!len || len >= ARRAY_SIZE(data->cFileName) || wcschr( name, '~' )) return FALSE;
 +    if (!get_listing_short_name( name, len, short_name )) return FALSE;
 +
-+    InitializeObjectAttributes( &attr, (UNICODE_STRING *)nt_name, 0, 0, NULL );
++    InitializeObjectAttributes( &attr, (UNICODE_STRING *)nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (wine_check_exact_file_name( &attr )) return FALSE;
 +    if (NtQueryFullAttributesFile( &attr, &info )) return FALSE;
 +    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return FALSE;
 +
@@ -103,7 +107,7 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
  /******************************************************************************
   *	FindFirstFileExW   (kernelbase.@)
   */
-@@ -1274,7 +1363,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+@@ -1274,7 +1366,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
                                                    LPVOID filter, DWORD flags )
  {
      WCHAR *mask;
@@ -112,7 +116,7 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
      FIND_FIRST_INFO *info = NULL;
      UNICODE_STRING nt_name;
      OBJECT_ATTRIBUTES attr;
-@@ -1340,8 +1429,10 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+@@ -1340,8 +1432,10 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
      }
      else
      {
@@ -124,7 +128,7 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
          if (has_wildcard)
          {
              size = 8192;
-@@ -1366,9 +1457,14 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+@@ -1366,9 +1460,14 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
      }
  
      InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
@@ -142,7 +146,7 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
      if (status != STATUS_SUCCESS)
      {
          if (status == STATUS_OBJECT_NAME_NOT_FOUND)
-@@ -1398,6 +1494,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
+@@ -1398,6 +1497,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileExW( LPCWSTR filename, FINDEX_INFO_
          CloseHandle( info->handle );
          info->handle = 0;
      }
@@ -150,3 +154,135 @@ of its name: so the name is looked up exactly as it was given, and if it isn't f
      else
      {
          WCHAR *fixedup_mask = mask;
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3753,6 +3753,19 @@ NTSTATUS WINAPI compat_wine_nt_to_unix_file_name( const OBJECT_ATTRIBUTES *attr,
+     return WINE_UNIX_CALL( unix_compat_wine_nt_to_unix_file_name, &params );
+ }
+ 
++/***********************************************************************
++ *           wine_check_exact_file_name
++ *
++ * Check that there is a file with the name in attr, and that its name on disk is the same one, including the case of the letters.
++ * Only the system calls of a few stat() are needed, none of them to the server.
++ */
++NTSTATUS WINAPI wine_check_exact_file_name( const OBJECT_ATTRIBUTES *attr )
++{
++    struct wine_check_exact_file_name_params params = { .attr = attr };
++
++    return WINE_UNIX_CALL( unix_wine_check_exact_file_name, &params );
++}
++
+ /***********************************************************************
+  *           __wine_unix_spawnvp
+  */
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1759,6 +1759,7 @@
+ @ stdcall __wine_get_unix_env(ptr ptr long)
+ @ stdcall __wine_set_unix_env(ptr ptr)
+ @ stdcall wine_nt_to_unix_file_name(ptr ptr ptr long) compat_wine_nt_to_unix_file_name
++@ stdcall wine_check_exact_file_name(ptr)
+ 
+ # Debugging
+ @ stdcall -norelay __wine_dbg_write(ptr long)
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -8456,3 +8456,35 @@ NTSTATUS WINAPI unixcall_compat_wine_nt_to_unix_file_name( void *args )
+     free( nt_name.Buffer );
+     return status;
+ }
++
++
++NTSTATUS WINAPI unixcall_wine_check_exact_file_name( void *args )
++{
++    struct wine_check_exact_file_name_params *p = args;
++    OBJECT_ATTRIBUTES new_attr = *p->attr;
++    const WCHAR *name = new_attr.ObjectName->Buffer, *end = name + new_attr.ObjectName->Length / sizeof(WCHAR), *last = end;
++    char expect[MAX_DIR_ENTRY_LEN * 3 + 1], *unix_name = NULL, *found;
++    UNICODE_STRING nt_name;
++    NTSTATUS status;
++    int len;
++
++    while (last > name && last[-1] != '\\') last--;
++    len = ntdll_wcstoumbs( last, end - last, expect, sizeof(expect) - 1, TRUE );
++    if (len <= 0) return STATUS_OBJECT_NAME_NOT_FOUND;
++    expect[len] = 0;
++
++    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
++    {
++        if (!(found = strrchr( unix_name, '/' )) || found == unix_name || strcmp( found + 1, expect ))
++            status = STATUS_OBJECT_NAME_NOT_FOUND;
++        else
++        {
++            /* where the file system ignores the case, stat() doesn't tell the one on disk */
++            *found = 0;
++            if (!get_dir_case_sensitivity( AT_FDCWD, unix_name )) status = STATUS_OBJECT_NAME_NOT_FOUND;
++        }
++    }
++    free( unix_name );
++    free( nt_name.Buffer );
++    return status;
++}
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1435,6 +1435,7 @@ static const unixlib_entry_t unix_call_funcs[] =
+     steamclient_setup_trampolines,
+     debugstr_pc,
+     unixcall_compat_wine_nt_to_unix_file_name,
++    unixcall_wine_check_exact_file_name,
+ };
+ 
+ 
+@@ -1518,6 +1519,11 @@ static NTSTATUS wow64_compat_wine_nt_to_unix_file_name( void *args )
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
++static NTSTATUS wow64_wine_check_exact_file_name( void *args )
++{
++    return STATUS_NOT_SUPPORTED;  /* the caller does without it */
++}
++
+ const unixlib_entry_t unix_call_wow64_funcs[] =
+ {
+     wow64_load_so_dll,
+@@ -1534,6 +1540,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
+     wow64_steamclient_setup_trampolines,
+     wow64_debugstr_pc,
+     wow64_compat_wine_nt_to_unix_file_name,
++    wow64_wine_check_exact_file_name,
+ };
+ 
+ #endif  /* _WIN64 */
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -385,6 +385,7 @@ extern NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
+                                        char **unix_name, UINT disposition, BOOL open_reparse );
+ extern NTSTATUS unix_to_nt_file_name( const char *unix_name, WCHAR **nt, UINT disposition );
+ extern NTSTATUS WINAPI unixcall_compat_wine_nt_to_unix_file_name( void *args );
++extern NTSTATUS WINAPI unixcall_wine_check_exact_file_name( void *args );
+ extern NTSTATUS get_full_path( char *name, const WCHAR *curdir, UNICODE_STRING *nt_name );
+ extern NTSTATUS get_nt_path( const WCHAR *name, UNICODE_STRING *nt_name );
+ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK access,
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -108,6 +108,11 @@ struct compat_wine_nt_to_unix_file_name_params
+     unsigned int disposition;
+ };
+ 
++struct wine_check_exact_file_name_params
++{
++    const OBJECT_ATTRIBUTES *attr;
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -124,6 +129,7 @@ enum ntdll_unix_funcs
+     unix_steamclient_setup_trampolines,
+     unix_debugstr_pc,
+     unix_compat_wine_nt_to_unix_file_name,
++    unix_wine_check_exact_file_name,
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;
